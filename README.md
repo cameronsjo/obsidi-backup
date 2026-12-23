@@ -216,14 +216,14 @@ curl -i http://localhost:8080/health/deep
 
 Answers `200` when every check is `healthy` or `disabled`, and `503` otherwise, so monitors that read only the status code see a failure. The container's built-in `HEALTHCHECK` uses it.
 
-- `backup` — `unhealthy` when a change has waited more than 24 hours for a commit and restic snapshot. `unknown` when no backup is on record and the service has been up longer than `DEBOUNCE_SECONDS`. Files that git ignores aren't covered: changing one doesn't start a restic run, so it reaches a snapshot only with the next tracked change.
+- `backup` — `unhealthy` when a change has waited more than 24 hours for a commit and restic snapshot. `unknown` when no backup is on record and the service has been up longer than `DEBOUNCE_SECONDS`. Files that git ignores aren't covered: changing one doesn't start a restic run, so it reaches a snapshot only with the next tracked change. A commit made in the vault by another writer counts as waiting until the next tracked change is backed up, even if restic already has its files, so this check can answer `503` with nothing missing.
 - `push` — `unhealthy` when a commit has waited more than 24 hours to reach `GIT_REMOTE_URL`. `disabled` when no remote is set. A manual `git push` doesn't clear it; the next pushed commit does.
 
 A new install reports `unknown` (`503`) from one debounce period after startup until its first backup completes. Keep `STATE_DIR` on a volume, or a recreated container does the same until the next vault change is backed up. In `DRY_RUN` mode, simulated backups count as backups.
 
 It only knows about changes the watcher saw. A stopped sync client, edits made while the container was down, or a mount that sends no inotify events (such as NFS) leave it `healthy`. Watch `sync_pipeline_status` as well.
 
-If something restarts unhealthy containers for you (Docker Swarm, autoheal), override the container's `HEALTHCHECK` to probe `/health`. A restart discards the pending debounce timer and can interrupt a long first backup, so repeated restarts can stop backups from ever running.
+If something restarts unhealthy containers for you (Docker Swarm, autoheal), override the container's `HEALTHCHECK` to probe `/health`. A restart discards the pending debounce timer and can interrupt a long first backup, so repeated restarts can stop backups from ever running. Do the same if a proxy such as Traefik routes to `/ui` by container health, or the restore UI disappears when backups fail.
 
 ### `/status` — full pipeline signal
 
