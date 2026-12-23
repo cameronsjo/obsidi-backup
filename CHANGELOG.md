@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported success. It now fails and sends the error notification.
 - Backup runs no longer overlap when a change arrives during a long backup. The
   later run waits for the earlier one.
+- Untitled renamer could hide a note: a generated title starting with `.`
+  became a dotfile name, which Obsidian does not show. Leading dots are now
+  stripped from titles, a title with nothing left keeps the `Untitled` name,
+  and notes inside dot-folders are no longer renamed.
 - `restic prune` never succeeded after a killed run: stale repository locks
   were never cleared. `restic unlock` (never `--remove-all`) now runs before
   `restic backup` and before forget/prune, and the lock holder is logged if
