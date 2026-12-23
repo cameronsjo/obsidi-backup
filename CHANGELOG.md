@@ -26,8 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after startup until its first backup completes. So is a container recreated
   without a volume for `STATE_DIR`, including on this upgrade, until the next
   vault change is backed up: mount one at `/app/state`. If Docker Swarm or
-  autoheal restarts your unhealthy containers, override `HEALTHCHECK` to probe
-  `/health`.
+  autoheal restarts your unhealthy containers, or a proxy such as Traefik stops
+  routing to them, override `HEALTHCHECK` to probe `/health`.
 
 ### Fixed
 
