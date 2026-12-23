@@ -20,7 +20,7 @@ from vault_backup import backup
 from vault_backup.backup import BackupResult, get_head, get_unpushed_commits, run_backup
 from vault_backup.config import Config
 from vault_backup.health import HealthState
-from vault_backup.push_retry import PushRetrier, backup_turn
+from vault_backup.push_retry import PushRetrier
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -71,7 +71,7 @@ def other_writer(tmp_path: Path, config: Config, remote: Path) -> Path:
 
 @pytest.fixture()
 def retrier(config: Config, tmp_state_dir: Path) -> PushRetrier:
-    return PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock())
+    return PushRetrier(config, tmp_state_dir, MagicMock())
 
 
 def take_offline(remote: Path) -> Path:
@@ -365,7 +365,7 @@ class TestPushRetrier:
 
     def test_skips_while_backup_holds_the_lock(self, retrier: PushRetrier, tmp_vault: Path) -> None:
         commit(tmp_vault, "a.md", "x")
-        with backup_turn(retrier._lock):
+        with backup.run_lock:
             retrier.retry_once()
             assert get_unpushed_commits(tmp_vault).count == 1
         retrier.retry_once()
@@ -375,7 +375,7 @@ class TestPushRetrier:
         self, config: Config, tmp_state_dir: Path, tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         commit(tmp_vault, "a.md", "x")
-        retrier = PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock(), interval=0.01)
+        retrier = PushRetrier(config, tmp_state_dir, MagicMock(), interval=0.01)
         real, calls, done = retrier.retry_once, [], threading.Event()
 
         def flaky() -> None:
@@ -397,7 +397,7 @@ class TestPushRetrier:
     ) -> None:
         thread = MagicMock()
         monkeypatch.setattr("vault_backup.push_retry.threading.Thread", thread)
-        PushRetrier(replace(config, **change), tmp_state_dir, threading.Lock(), MagicMock()).start()
+        PushRetrier(replace(config, **change), tmp_state_dir, MagicMock()).start()
         thread.assert_not_called()
 
 
@@ -494,6 +494,12 @@ class TestRemoteUrlRewrite:
         main_module.initialize_git(aliased)
         assert HealthState(config=aliased).to_status_dict()["push"] == "ok"
 
+    def test_extra_push_url_is_kept(self, config: Config, tmp_vault: Path) -> None:
+        git(tmp_vault, "remote", "set-url", "--add", "origin", "/second.git")
+        main_module.initialize_git(config)
+        urls = git(tmp_vault, "config", "--get-all", "remote.origin.url").splitlines()
+        assert urls == [config.git_remote_url, "/second.git"]
+
 
 class TestOwedSnapshot:
     @pytest.fixture()
@@ -555,16 +561,42 @@ class TestOwedSnapshot:
         assert backup.is_snapshot_owed(tmp_state_dir)
 
     @pytest.mark.usefixtures("diverged")
+    def test_late_snapshot_stops_the_backup_clock(
+        self, retrier: PushRetrier, config: Config, tmp_state_dir: Path, restic: MagicMock
+    ) -> None:
+        """/health/deep must recover once restic has the pulled-in files."""
+        clock = tmp_state_dir / "unbacked_since"
+        retrier.retry_once()
+        clock.write_text("1700000000")
+        run_backup(config, tmp_state_dir)  # the watcher's run: nothing to commit
+        assert clock.read_text() == "1700000000"
+        restic.return_value = True
+        retrier.retry_once()
+        assert clock.read_text() == "0"
+
+    @pytest.mark.usefixtures("diverged")
+    def test_late_snapshot_keeps_the_clock_for_uncommitted_changes(
+        self, retrier: PushRetrier, tmp_vault: Path, tmp_state_dir: Path, restic: MagicMock
+    ) -> None:
+        clock = tmp_state_dir / "unbacked_since"
+        retrier.retry_once()
+        clock.write_text("1700000000")
+        (tmp_vault / "note.md").write_text("not committed yet\n")
+        restic.return_value = True
+        retrier.retry_once()
+        assert clock.read_text() == "1700000000"
+
+    @pytest.mark.usefixtures("diverged")
     def test_survives_restart(
         self, retrier: PushRetrier, config: Config, tmp_state_dir: Path, restic: MagicMock
     ) -> None:
         retrier.retry_once()
-        PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock()).retry_once()
+        PushRetrier(config, tmp_state_dir, MagicMock()).retry_once()
         assert restic.call_count == 2
 
 
 class TestRunWiring:
-    def test_starts_retrier_and_backs_up_under_its_lock(
+    def test_starts_retrier_and_backs_up_on_changes(
         self, config: Config, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         retrier, watcher = MagicMock(), MagicMock()
@@ -573,34 +605,12 @@ class TestRunWiring:
         monkeypatch.setattr(main_module, "VaultWatcher", watcher)
         for name in ("validate_environment", "check_restic", "HealthServer", "signal"):
             monkeypatch.setattr(main_module, name, MagicMock())
-        held = []
 
         main_module._run()
         retrier.return_value.start.assert_called_once()
 
-        lock = retrier.call_args.args[2]
-
-        def fake_backup(*_: object) -> BackupResult:
-            held.append(lock.locked())
-            return BackupResult(success=True)
-
-        monkeypatch.setattr(main_module, "run_backup", fake_backup)
+        run_backup = MagicMock(return_value=BackupResult(success=True))
+        monkeypatch.setattr(main_module, "run_backup", run_backup)
         on_changes = watcher.call_args.args[1]
         on_changes()
-        assert held == [True]
-        assert not lock.locked()
-
-
-class TestBackupTurn:
-    def test_backup_proceeds_when_lock_is_stuck(self) -> None:
-        lock = threading.Lock()
-        lock.acquire()
-        with backup_turn(lock, wait=0.01):
-            pass
-        assert lock.locked()  # still owned by the stuck holder
-
-    def test_releases_on_error(self) -> None:
-        lock = threading.Lock()
-        with pytest.raises(RuntimeError), backup_turn(lock):
-            raise RuntimeError
-        assert not lock.locked()
+        run_backup.assert_called_once()

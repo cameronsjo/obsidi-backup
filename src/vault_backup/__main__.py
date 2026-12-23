@@ -7,7 +7,6 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 from pathlib import Path
 
 from pythonjsonlogger.json import JsonFormatter
@@ -17,7 +16,7 @@ from vault_backup.backup import BackupResult, check_restic_repository, run_backu
 from vault_backup.config import Config
 from vault_backup.health import HealthServer
 from vault_backup.notify import Notifier
-from vault_backup.push_retry import PUSH_RETRY_SECONDS, PushRetrier, backup_turn
+from vault_backup.push_retry import PUSH_RETRY_SECONDS, PushRetrier
 from vault_backup.state import read_timestamp
 from vault_backup.ui import RestoreHandler
 from vault_backup.watcher import VaultWatcher
@@ -198,7 +197,7 @@ def initialize_git(config: Config) -> None:
     if config.git_remote_url:
         _result = subprocess.run(
             # Not `git remote get-url`: that applies url.*.insteadOf rewrites
-            ["git", "config", "--get", "remote.origin.url"],
+            ["git", "config", "--get-all", "remote.origin.url"],
             cwd=vault_path, capture_output=True, text=True,
         )
         if _result.returncode != 0:
@@ -207,7 +206,8 @@ def initialize_git(config: Config) -> None:
                 cwd=vault_path, check=True,
             )
             log.info("Git remote added", extra={"remote_url": config.git_remote_url})
-        elif _result.stdout.strip() != config.git_remote_url:
+        # origin can have extra push URLs; the first is the one git fetches from
+        elif _result.stdout.splitlines()[0] != config.git_remote_url:
             # Remove and re-add instead of set-url: that drops the old remote's
             # tracking refs, which would make /status report commits as pushed
             # that the new remote has never seen.
@@ -388,16 +388,13 @@ def _run() -> None:
             config.notify.level.value,
         )
 
-    # Backup runs and push retries must not run git in the vault at the same time
-    git_lock = threading.Lock()
-    push_retrier = PushRetrier(config, state_dir, git_lock, notifier)
+    push_retrier = PushRetrier(config, state_dir, notifier)
 
     # Backup callback for watcher
     def on_changes() -> None:
         """Called by watcher when changes are detected and debounce period elapses."""
         try:
-            with backup_turn(git_lock):
-                result = run_backup(config, state_dir)
+            result = run_backup(config, state_dir)
             _notify_result(notifier, result)
         except Exception:
             log.exception("Unexpected error during backup")

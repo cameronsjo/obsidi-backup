@@ -24,8 +24,9 @@ log = logging.getLogger(__name__)
 
 _USER_AGENT = f"ObsidianBackup/{__version__}"
 
-# Each debounce fires on its own thread, so one can come due during a long run
-_run_lock = threading.Lock()
+# Each debounce fires on its own thread, so one can come due during a long run.
+# Push retries take it too: they must not run git in the vault alongside a backup.
+run_lock = threading.Lock()
 
 
 @dataclass
@@ -645,6 +646,8 @@ def _head_is_backed_up(vault_path: Path, state_dir: Path) -> bool:
     A clean tree can still hold a commit restic never saw: one whose backup
     failed, or one made in the vault by another writer.
     """
+    if is_snapshot_owed(state_dir):
+        return False
     try:
         backed_up_head = (state_dir / "last_backup_head").read_text().strip()
     except OSError:
@@ -655,6 +658,15 @@ def _head_is_backed_up(vault_path: Path, state_dir: Path) -> bool:
     last_commit = read_timestamp(state_dir / "last_commit") or 0
     last_backup = read_timestamp(state_dir / "last_backup") or 0
     return last_commit <= last_backup
+
+
+def settle_unbacked(vault_path: Path, state_dir: Path, started: int) -> None:
+    """Stop the ``unbacked_since`` clock if nothing is waiting to be backed up.
+
+    *started* is when the snapshot began; a later change keeps the clock running.
+    """
+    if not has_changes(vault_path) and _head_is_backed_up(vault_path, state_dir):
+        _clear_unbacked(state_dir, started)
 
 
 def _restic_unlock_stale() -> None:
@@ -745,12 +757,12 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
     Runs one at a time. An overlapping call waits, so state files are always
     written by the newest run last.
     """
-    with _run_lock:
+    with run_lock:
         return _run_backup(config, state_dir)
 
 
 def _run_backup(config: Config, state_dir: Path) -> BackupResult:
-    """Run full backup. The caller holds ``_run_lock``."""
+    """Run full backup. The caller holds ``run_lock``."""
     vault_path = Path(config.vault_path)
     run_started = int(datetime.now(UTC).timestamp())
     log.info("Starting backup run", extra={"vault_path": str(vault_path)})

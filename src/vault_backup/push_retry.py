@@ -5,8 +5,6 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,6 +20,8 @@ from vault_backup.backup import (
     is_git_operation_in_progress,
     is_snapshot_owed,
     mark_snapshot_owed,
+    run_lock,
+    settle_unbacked,
 )
 
 if TYPE_CHECKING:
@@ -31,27 +31,10 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PUSH_RETRY_SECONDS = 900
-_BACKUP_LOCK_WAIT_SECONDS = 600
 # Remind once a day while the oldest unpushed commit is older than a day
 _REMINDER_SECONDS = 86400
 # Shorter than the 10 seconds Docker allows between SIGTERM and SIGKILL
 _STOP_WAIT_SECONDS = 5
-
-
-@contextmanager
-def backup_turn(lock: threading.Lock, wait: float = _BACKUP_LOCK_WAIT_SECONDS) -> Iterator[None]:
-    """Hold *lock* for a backup run, but never let it block the backup for good.
-
-    A push retry on a dead connection holds the lock until git times out. After *wait* seconds the backup goes ahead without it.
-    """
-    acquired = lock.acquire(timeout=wait)
-    if not acquired:
-        log.warning("Git lock still held, running backup without it", extra={"waited": wait})
-    try:
-        yield
-    finally:
-        if acquired:
-            lock.release()
 
 
 class PushRetrier:
@@ -61,7 +44,6 @@ class PushRetrier:
         self,
         config: Config,
         state_dir: Path,
-        lock: threading.Lock,
         notifier: Notifier,
         interval: float = PUSH_RETRY_SECONDS,
     ) -> None:
@@ -69,7 +51,6 @@ class PushRetrier:
         self.vault_path = Path(config.vault_path)
         self.state_dir = state_dir
         self.interval = interval
-        self._lock = lock
         self._stop = threading.Event()
         self._notifier = notifier
         self._thread: threading.Thread | None = None
@@ -103,16 +84,14 @@ class PushRetrier:
 
     def retry_once(self) -> None:
         """Push commits missing from the remote, then run restic if it is owed."""
-        if not self._lock.acquire(blocking=False):
+        if not run_lock.acquire(blocking=False):
             log.info("Backup in progress, skipping push retry")
             return
         try:
             stuck = self._push_leftovers()
-            snapshot_failed = is_snapshot_owed(self.state_dir) and not backup_restic_and_record(
-                self.config, self.vault_path, self.state_dir
-            )
+            snapshot_failed = is_snapshot_owed(self.state_dir) and not self._run_owed_snapshot()
         finally:
-            self._lock.release()
+            run_lock.release()
         if stuck is not None:
             self._remind(stuck)
         if snapshot_failed:
@@ -153,6 +132,16 @@ class PushRetrier:
             on_pulled=note_pulled_changes,
         )
         return None if pushed else unpushed
+
+    def _run_owed_snapshot(self) -> bool:
+        """Run restic for pulled-in changes. Returns True if it succeeded."""
+        started = int(time.time())
+        if not backup_restic_and_record(self.config, self.vault_path, self.state_dir):
+            return False
+        # The watcher's run for these files may have been before this snapshot,
+        # and left the clock running because restic did not have them yet
+        settle_unbacked(self.vault_path, self.state_dir, started)
+        return True
 
     def _alert_snapshot_failed(self) -> None:
         """Send an error for a failed owed snapshot, at most once a day."""
