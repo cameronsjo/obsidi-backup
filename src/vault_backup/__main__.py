@@ -7,15 +7,17 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from pythonjsonlogger.json import JsonFormatter
 
 from vault_backup import __version__
-from vault_backup.backup import BackupResult, run_backup
+from vault_backup.backup import BackupResult, check_restic_repository, run_backup
 from vault_backup.config import Config
 from vault_backup.health import HealthServer
 from vault_backup.notify import Notifier
+from vault_backup.push_retry import PUSH_RETRY_SECONDS, PushRetrier, backup_turn
 from vault_backup.ui import RestoreHandler
 from vault_backup.watcher import VaultWatcher
 
@@ -186,13 +188,19 @@ def initialize_git(config: Config) -> None:
             )
             log.info("Git remote added", extra={"remote_url": config.git_remote_url})
         elif _result.stdout.strip() != config.git_remote_url:
+            # Remove and re-add instead of set-url: that drops the old remote's
+            # tracking refs, which would make /status report commits as pushed
+            # that the new remote has never seen.
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=vault_path, check=True)
             subprocess.run(
-                ["git", "remote", "set-url", "origin", config.git_remote_url],
+                ["git", "remote", "add", "origin", config.git_remote_url],
                 cwd=vault_path, check=True,
             )
             log.info("Git remote updated", extra={"remote_url": config.git_remote_url})
         else:
             log.info("Git remote unchanged", extra={"remote_url": config.git_remote_url})
+    else:
+        log.warning("Git push disabled: GIT_REMOTE_URL not set")
 
     log.info(
         "Git configured: %s <%s>",
@@ -202,19 +210,9 @@ def initialize_git(config: Config) -> None:
     )
 
 
-def check_restic(config: Config) -> None:
-    """Check if restic repository is initialized."""
-    result = subprocess.run(
-        ["restic", "snapshots", "--quiet"],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        log.warning(
-            "Restic repository not found. Run 'restic init' to initialize. "
-            "Continuing without backup functionality"
-        )
-    else:
+def check_restic() -> None:
+    """Check at startup that the restic repository can be read."""
+    if check_restic_repository():
         log.info("Restic repository verified")
 
 
@@ -281,6 +279,25 @@ def _format_success(result: BackupResult) -> str:
     return "\n".join(parts) if parts else "Backup completed successfully."
 
 
+_PUSH_FAILED_TEXT = (
+    "The commit could not be pushed to the git remote. "
+    f"Retrying every {PUSH_RETRY_SECONDS // 60} minutes."
+)
+
+
+def _notify_result(notifier: Notifier, result: BackupResult) -> None:
+    """Send the notification that matches a backup result, if any."""
+    if not result.success:
+        notifier.error("Vault Backup Failed", _format_failure(result))
+    elif result.push_ok is False:
+        notifier.warning(
+            "Vault Backup Not Pushed",
+            f"{_PUSH_FAILED_TEXT}\n{_format_success(result)}",
+        )
+    elif result.backup_created:
+        notifier.success("Vault Backup Complete", _format_success(result))
+
+
 def _format_failure(result: BackupResult) -> str:
     """Build a rich failure notification message."""
     parts: list[str] = []
@@ -290,6 +307,8 @@ def _format_failure(result: BackupResult) -> str:
 
     if result.commit_created and not result.backup_created:
         parts.append("Git commit succeeded but restic backup failed.")
+        if result.push_ok is False:
+            parts.append(_PUSH_FAILED_TEXT)
     elif not result.commit_created and result.changes_summary:
         parts.append(f"Failed to commit {result.file_count} changed file(s).")
 
@@ -337,7 +356,7 @@ def _run() -> None:
     initialize_state_dir(state_dir)
     validate_vault(vault_path)
     initialize_git(config)
-    check_restic(config)
+    check_restic()
 
     # Create notifier
     notifier = Notifier(config.notify)
@@ -348,22 +367,17 @@ def _run() -> None:
             config.notify.level.value,
         )
 
+    # Backup runs and push retries must not run git in the vault at the same time
+    git_lock = threading.Lock()
+    push_retrier = PushRetrier(config, state_dir, git_lock, notifier)
+
     # Backup callback for watcher
     def on_changes() -> None:
         """Called by watcher when changes are detected and debounce period elapses."""
         try:
-            result = run_backup(config, state_dir)
-
-            if result.success and result.backup_created:
-                notifier.success(
-                    "Vault Backup Complete",
-                    _format_success(result),
-                )
-            elif not result.success:
-                notifier.error(
-                    "Vault Backup Failed",
-                    _format_failure(result),
-                )
+            with backup_turn(git_lock):
+                result = run_backup(config, state_dir)
+            _notify_result(notifier, result)
         except Exception:
             log.exception("Unexpected error during backup")
             notifier.error(
@@ -379,6 +393,7 @@ def _run() -> None:
     # Start watcher
     watcher = VaultWatcher(config, on_changes)
     watcher.start()
+    push_retrier.start()
 
     # Handle shutdown signals
     shutdown_event = False
@@ -391,6 +406,7 @@ def _run() -> None:
 
         sig_name = signal.Signals(signum).name
         log.info("Received %s, shutting down...", sig_name)
+        push_retrier.stop()
         watcher.stop()
         health_server.stop()
 

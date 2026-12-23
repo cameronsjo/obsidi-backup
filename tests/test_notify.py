@@ -189,6 +189,29 @@ class TestNotifier:
         notifier.success("Success", "msg")
         assert len(RecordingHandler.requests) == 1
 
+    @pytest.mark.parametrize(
+        ("level", "sent"),
+        [
+            (NotifyLevel.ALL, True),
+            (NotifyLevel.ERRORS_ONLY, True),
+            (NotifyLevel.SUCCESS_ONLY, False),
+            (NotifyLevel.NONE, False),
+        ],
+    )
+    def test_warning_filtered_like_error(
+        self, webhook_server: str, level: NotifyLevel, sent: bool
+    ) -> None:
+        notifier = Notifier(NotifyConfig(level=level, generic_webhook_url=webhook_server))
+        notifier.warning("Warning", "msg")
+        assert [r["body"]["status"] for r in RecordingHandler.requests] == ["warning"] * sent
+
+    def test_warning_is_distinct_in_discord_and_slack(self, webhook_server: str) -> None:
+        config = NotifyConfig(discord_webhook_url=webhook_server, slack_webhook_url=webhook_server)
+        Notifier(config).warning("Warning", "msg")
+        discord, slack = (r["body"] for r in RecordingHandler.requests)
+        assert discord["embeds"][0]["color"] == DiscordWebhook.COLOR_WARNING
+        assert slack["blocks"][0]["text"]["text"] == ":warning: Warning"
+
     def test_level_all_sends_both(self, webhook_server: str) -> None:
         config = NotifyConfig(
             level=NotifyLevel.ALL,

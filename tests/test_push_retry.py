@@ -1,0 +1,389 @@
+"""Tests for push failure reporting, the timed push retry and push status.
+
+These use real git repositories, with a bare repository as the remote.
+"""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from vault_backup import __main__ as main_module
+from vault_backup import backup
+from vault_backup.backup import BackupResult, get_head, get_unpushed_commits, run_backup
+from vault_backup.config import Config
+from vault_backup.health import HealthState
+from vault_backup.push_retry import PushRetrier, backup_turn
+
+
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=cwd, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def commit(repo: Path, name: str, content: str) -> None:
+    (repo / name).write_text(content)
+    git(repo, "add", name)
+    git(repo, "commit", "-m", f"add {name}")
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's git config out, and initialize_git's writes in."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "gitconfig-system"))
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@localhost")
+
+
+@pytest.fixture()
+def remote(tmp_path: Path) -> Path:
+    path = tmp_path / "remote.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(path))
+    return path
+
+
+@pytest.fixture()
+def config(default_config: Config, tmp_vault: Path, remote: Path) -> Config:
+    """Vault with one pushed commit."""
+    git(tmp_vault, "init", "-b", "main")
+    git(tmp_vault, "remote", "add", "origin", str(remote))
+    commit(tmp_vault, "note.md", "one\n")
+    git(tmp_vault, "push", "origin", "HEAD")
+    return replace(default_config, git_remote_url=str(remote))
+
+
+@pytest.fixture()
+def other_writer(tmp_path: Path, config: Config, remote: Path) -> Path:
+    path = tmp_path / "other"
+    git(tmp_path, "clone", str(remote), str(path))
+    return path
+
+
+@pytest.fixture()
+def retrier(config: Config, tmp_state_dir: Path) -> PushRetrier:
+    return PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock())
+
+
+def take_offline(remote: Path) -> Path:
+    return remote.rename(remote.with_name("offline.git"))
+
+
+class TestUnpushedCommits:
+    def test_none_when_all_pushed(self, config: Config, tmp_vault: Path) -> None:
+        assert get_unpushed_commits(tmp_vault).count == 0
+
+    def test_counts_and_dates_oldest(
+        self, config: Config, tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        for name, stamp in (("a.md", 1700000000), ("b.md", 1700005000)):
+            monkeypatch.setenv("GIT_AUTHOR_DATE", f"{stamp} +0000")
+            commit(tmp_vault, name, "x")
+        unpushed = get_unpushed_commits(tmp_vault)
+        assert unpushed.count == 2
+        assert unpushed.oldest_timestamp == 1700000000
+
+    def test_never_pushed_counts_everything(self, tmp_vault: Path) -> None:
+        git(tmp_vault, "init")
+        commit(tmp_vault, "a.md", "x")
+        assert get_unpushed_commits(tmp_vault).count == 1
+
+    def test_unknown_without_commits_or_vault(self, tmp_vault: Path) -> None:
+        git(tmp_vault, "init")
+        assert get_unpushed_commits(tmp_vault) is None
+        assert get_unpushed_commits(tmp_vault / "missing") is None
+
+
+class TestPushStatus:
+    def test_disabled_without_remote_url(self, default_config: Config) -> None:
+        status = HealthState(config=default_config).to_status_dict()
+        assert status["push"] == "disabled"
+        assert status["unpushed_commits"] is None
+
+    def test_ok_when_pushed(self, config: Config) -> None:
+        status = HealthState(config=config).to_status_dict()
+        assert status["push"] == "ok"
+        assert status["unpushed_commits"] == 0
+        assert status["oldest_unpushed_commit_at"] is None
+        assert status["seconds_since_oldest_unpushed_commit"] is None
+
+    def test_pending_with_age(
+        self, config: Config, tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GIT_AUTHOR_DATE", f"{int(time.time()) - 3600} +0000")
+        commit(tmp_vault, "a.md", "x")
+        status = HealthState(config=config).to_status_dict()
+        assert status["push"] == "pending"
+        assert status["unpushed_commits"] == 1
+        assert status["oldest_unpushed_commit_at"].endswith("Z")
+        assert 3600 <= status["seconds_since_oldest_unpushed_commit"] < 3660
+
+    def test_unknown_without_commits(self, config_with_remote: Config, tmp_vault: Path) -> None:
+        git(tmp_vault, "init")
+        assert HealthState(config=config_with_remote).to_status_dict()["push"] == "unknown"
+
+    def test_pending_after_remote_url_changes(
+        self, config: Config, tmp_path: Path, tmp_vault: Path
+    ) -> None:
+        """Commits pushed to the old remote are not on the new one."""
+        new_config = replace(config, git_remote_url=str(tmp_path / "new.git"))
+        main_module.initialize_git(new_config)
+        assert git(tmp_vault, "remote", "get-url", "origin") == new_config.git_remote_url
+        assert HealthState(config=new_config).to_status_dict()["push"] == "pending"
+
+
+class TestPushFailureReporting:
+    @pytest.mark.parametrize("restic_ok", [True, False])
+    def test_run_backup_reports_failed_push(
+        self,
+        config: Config,
+        remote: Path,
+        tmp_vault: Path,
+        tmp_state_dir: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        restic_ok: bool,
+    ) -> None:
+        monkeypatch.setattr(backup, "restic_backup", lambda *_: restic_ok)
+        monkeypatch.setattr(backup, "restic_prune", lambda *_: True)
+        take_offline(remote)
+        (tmp_vault / "note.md").write_text("two\n")
+        result = run_backup(config, tmp_state_dir)
+        assert result.commit_created is True
+        assert result.success is restic_ok
+        assert result.push_ok is False
+
+    def test_failed_push_sends_warning_not_success(self) -> None:
+        notifier = MagicMock()
+        main_module._notify_result(
+            notifier,
+            BackupResult(success=True, commit_created=True, backup_created=True, push_ok=False),
+        )
+        notifier.warning.assert_called_once()
+        notifier.success.assert_not_called()
+
+    def test_failed_restic_and_push_sends_one_error_naming_both(self) -> None:
+        notifier = MagicMock()
+        main_module._notify_result(
+            notifier,
+            BackupResult(success=False, commit_created=True, push_ok=False, error="Restic"),
+        )
+        notifier.warning.assert_not_called()
+        message = notifier.error.call_args[0][1]
+        assert "restic backup failed" in message
+        assert "could not be pushed" in message
+
+    @pytest.mark.parametrize("push_ok", [True, None])
+    def test_success_otherwise(self, push_ok: bool | None) -> None:
+        notifier = MagicMock()
+        main_module._notify_result(
+            notifier, BackupResult(success=True, backup_created=True, push_ok=push_ok)
+        )
+        notifier.success.assert_called_once()
+        notifier.warning.assert_not_called()
+
+    def test_no_notification_without_changes(self) -> None:
+        notifier = MagicMock()
+        main_module._notify_result(notifier, BackupResult(success=True))
+        assert notifier.mock_calls == []
+
+
+class TestStartupWarning:
+    @pytest.mark.parametrize("url", [None, "", "/remote.git"])
+    def test_warns_once_when_remote_unset(
+        self, default_config: Config, caplog: pytest.LogCaptureFixture, url: str | None
+    ) -> None:
+        main_module.initialize_git(replace(default_config, git_remote_url=url))
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == ([] if url else ["Git push disabled: GIT_REMOTE_URL not set"])
+
+
+class TestPushRetrier:
+    def test_pushes_leftover_commit_without_vault_change(
+        self, retrier: PushRetrier, remote: Path, tmp_vault: Path, tmp_state_dir: Path
+    ) -> None:
+        commit(tmp_vault, "a.md", "x")
+        offline = take_offline(remote)
+        retrier.retry_once()
+        assert not (tmp_state_dir / "last_push").exists()
+
+        offline.rename(remote)
+        retrier.retry_once()
+        assert git(remote, "rev-parse", "main") == get_head(tmp_vault)
+        assert (tmp_state_dir / "last_push").exists()
+
+    def test_rebases_after_outage_when_remote_moved(
+        self,
+        retrier: PushRetrier,
+        remote: Path,
+        tmp_vault: Path,
+        tmp_state_dir: Path,
+        other_writer: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An attempt that failed on the network does not count as a conflict."""
+        monkeypatch.setattr(backup, "restic_backup", lambda *_: True)
+        commit(tmp_vault, "a.md", "x")
+        commit(other_writer, "b.md", "y")
+        git(other_writer, "push", "origin", "HEAD")
+        offline = take_offline(remote)
+        retrier.retry_once()
+        offline.rename(remote)
+        retrier.retry_once()
+        assert git(remote, "rev-parse", "main") == get_head(tmp_vault)
+        assert (tmp_vault / "b.md").exists()
+        # The pulled-in file was not in the last snapshot
+        assert (tmp_state_dir / "last_backup").exists()
+
+    def test_refused_pull_is_not_remembered_as_conflict(
+        self,
+        retrier: PushRetrier,
+        tmp_vault: Path,
+        other_writer: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """git refuses to rebase a dirty tree; retry once the edit is undone."""
+        monkeypatch.setattr(backup, "restic_backup", lambda *_: True)
+        commit(tmp_vault, "a.md", "x")
+        commit(other_writer, "b.md", "y")
+        git(other_writer, "push", "origin", "HEAD")
+        git(tmp_vault, "fetch", "origin")
+        (tmp_vault / "note.md").write_text("being edited\n")
+        retrier.retry_once()
+        assert get_unpushed_commits(tmp_vault).count == 1
+        git(tmp_vault, "checkout", "note.md")
+        retrier.retry_once()
+        assert get_unpushed_commits(tmp_vault).count == 0
+
+    def test_does_not_repeat_a_conflicting_rebase(
+        self,
+        retrier: PushRetrier,
+        tmp_vault: Path,
+        other_writer: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        commit(tmp_vault, "note.md", "ours\n")
+        commit(other_writer, "note.md", "theirs\n")
+        git(other_writer, "push", "origin", "HEAD")
+        pulls = []
+        real = backup._pull_rebase
+        monkeypatch.setattr(backup, "_pull_rebase", lambda *args: pulls.append(args) or real(*args))
+
+        retrier.retry_once()
+        retrier.retry_once()
+        assert len(pulls) == 1
+        assert (tmp_vault / "note.md").read_text() == "ours\n"
+
+        commit(tmp_vault, "new.md", "x")
+        retrier.retry_once()
+        assert len(pulls) == 2
+
+        # Resolved on the remote: no local change needed
+        git(other_writer, "reset", "--hard", "HEAD~1")
+        commit(other_writer, "other.md", "y")
+        git(other_writer, "push", "--force", "origin", "HEAD")
+        monkeypatch.setattr(backup, "restic_backup", lambda *_: True)
+        retrier.retry_once()
+        assert len(pulls) == 3
+        assert get_unpushed_commits(tmp_vault).count == 0
+
+    @pytest.mark.parametrize(("age", "warnings"), [(3600, 0), (90000, 1)])
+    def test_reminds_daily_once_commit_is_a_day_old(
+        self,
+        retrier: PushRetrier,
+        remote: Path,
+        tmp_vault: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        age: int,
+        warnings: int,
+    ) -> None:
+        monkeypatch.setenv("GIT_AUTHOR_DATE", f"{int(time.time()) - age} +0000")
+        commit(tmp_vault, "a.md", "x")
+        take_offline(remote)
+        retrier.retry_once()
+        retrier.retry_once()
+        assert retrier._notifier.warning.call_count == warnings
+        if warnings:
+            retrier._last_reminder -= 86400
+            retrier.retry_once()
+            assert retrier._notifier.warning.call_count == 2
+
+    def test_stop_waits_for_running_retry(
+        self, retrier: PushRetrier, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started, finished = threading.Event(), threading.Event()
+
+        def slow() -> None:
+            started.set()
+            time.sleep(0.2)
+            finished.set()
+
+        monkeypatch.setattr(retrier, "retry_once", slow)
+        retrier.start()
+        assert started.wait(5)
+        retrier.stop()
+        assert finished.is_set()
+
+    def test_does_nothing_when_all_pushed(self, retrier: PushRetrier, tmp_state_dir: Path) -> None:
+        retrier.retry_once()
+        assert not (tmp_state_dir / "last_push").exists()
+
+    def test_skips_while_backup_holds_the_lock(self, retrier: PushRetrier, tmp_vault: Path) -> None:
+        commit(tmp_vault, "a.md", "x")
+        with backup_turn(retrier._lock):
+            retrier.retry_once()
+            assert get_unpushed_commits(tmp_vault).count == 1
+        retrier.retry_once()
+        assert get_unpushed_commits(tmp_vault).count == 0
+
+    def test_timer_pushes_and_survives_errors(
+        self, config: Config, tmp_state_dir: Path, tmp_vault: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        commit(tmp_vault, "a.md", "x")
+        retrier = PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock(), interval=0.01)
+        real, calls, done = retrier.retry_once, [], threading.Event()
+
+        def flaky() -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            real()
+            done.set()
+
+        monkeypatch.setattr(retrier, "retry_once", flaky)
+        retrier.start()
+        assert done.wait(10)
+        retrier.stop()
+        assert get_unpushed_commits(tmp_vault).count == 0
+
+    @pytest.mark.parametrize("change", [{"git_remote_url": None}, {"dry_run": True}])
+    def test_not_started_when_push_disabled(
+        self, config: Config, tmp_state_dir: Path, change: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        thread = MagicMock()
+        monkeypatch.setattr("vault_backup.push_retry.threading.Thread", thread)
+        PushRetrier(replace(config, **change), tmp_state_dir, threading.Lock(), MagicMock()).start()
+        thread.assert_not_called()
+
+
+class TestBackupTurn:
+    def test_backup_proceeds_when_lock_is_stuck(self) -> None:
+        lock = threading.Lock()
+        lock.acquire()
+        with backup_turn(lock, wait=0.01):
+            pass
+        assert lock.locked()  # still owned by the stuck holder
+
+    def test_releases_on_error(self) -> None:
+        lock = threading.Lock()
+        with pytest.raises(RuntimeError), backup_turn(lock):
+            raise RuntimeError
+        assert not lock.locked()

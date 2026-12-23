@@ -14,9 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Symmetric protection for two-writer vaults: if `.claude/` (or any other
   client-owned dotfolder) disappears from the server's working tree, the
   deletion is no longer recorded into the backup commit stream.
+- `/status` reports git push state: `push` (`ok`, `pending`, `disabled` or
+  `unknown`), `unpushed_commits`, `oldest_unpushed_commit_at` and
+  `seconds_since_oldest_unpushed_commit`.
+- Warning-level notifications. They pass `NOTIFY_LEVEL=errors` and are held
+  back by `success`; the generic webhook sends them as `"status": "warning"`.
 
 ### Fixed
 
+- A failed `git push` was reported as a successful backup and tried again only
+  after the next vault change. It now sends a warning notification and is
+  retried at startup and every 15 minutes until the remote has every commit,
+  with a daily warning once a commit has been unpushed for a day (#18).
+- Every restic failure was logged as "Restic repository not initialized". That
+  message is now kept for restic's exit code 10 (repository does not exist).
+  Other failures log "Restic unreachable or failed", and both include the exit
+  code and the first line of stderr (#17).
+- An unset `GIT_REMOTE_URL` disabled pushing silently. It now logs a warning at
+  startup and shows as `"push": "disabled"` in `/status` (#19).
 - `restic prune` never succeeded after a killed run: stale repository locks
   were never cleared. `restic unlock` (never `--remove-all`) now runs before
   `restic backup` and before forget/prune, and the lock holder is logged if

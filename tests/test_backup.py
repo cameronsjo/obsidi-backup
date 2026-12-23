@@ -194,7 +194,7 @@ class TestGitCommit:
     def test_no_changes_after_staging(self, mock_subprocess: MagicMock, default_config: Config) -> None:
         # git add succeeds, git diff --cached returns empty
         mock_subprocess.return_value.stdout = ""
-        success, summary, commit_msg, changed_files = git_commit(
+        success, summary, commit_msg, changed_files, _ = git_commit(
             default_config, Path(default_config.vault_path)
         )
         assert success is False
@@ -220,7 +220,7 @@ class TestGitCommit:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, summary, commit_msg, changed_files = git_commit(
+        success, summary, commit_msg, changed_files, _ = git_commit(
             default_config, Path(default_config.vault_path)
         )
         assert success is True
@@ -317,7 +317,7 @@ class TestGitCommit:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, _, commit_msg, changed_files = git_commit(config, Path("/vault"))
+        success, _, commit_msg, changed_files, _ = git_commit(config, Path("/vault"))
         assert success is True
         assert changed_files == ["file.md"]
         # Verify git reset was called
@@ -330,6 +330,32 @@ class TestResticBackup:
         mock_subprocess.return_value.returncode = 1
         result = restic_backup(default_config, Path(default_config.vault_path))
         assert result is False
+
+    @pytest.mark.parametrize(
+        ("exit_code", "stderr", "message"),
+        [
+            (10, "Fatal: repository does not exist: x\nIs there", "not initialized"),
+            (1, "Fatal: unable to open repository: no such host\nmore", "unreachable or failed"),
+            (12, "Fatal: wrong password or no key found", "unreachable or failed"),
+            (1, "", "unreachable or failed"),
+        ],
+    )
+    def test_logs_why_repository_check_failed(
+        self,
+        mock_subprocess: MagicMock,
+        default_config: Config,
+        caplog: pytest.LogCaptureFixture,
+        exit_code: int,
+        stderr: str,
+        message: str,
+    ) -> None:
+        mock_subprocess.return_value.returncode = exit_code
+        mock_subprocess.return_value.stderr = stderr
+        assert restic_backup(default_config, Path(default_config.vault_path)) is False
+        record = caplog.records[0]
+        assert message in record.getMessage()
+        assert record.exit_code == exit_code
+        assert record.stderr == stderr.split("\n")[0]
 
     def test_succeeds_when_initialized(self, mock_subprocess: MagicMock, default_config: Config) -> None:
         mock_subprocess.return_value.returncode = 0
@@ -712,7 +738,7 @@ class TestGitPush:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, _, _, _ = git_commit(
+        success, _, _, _, _ = git_commit(
             config_with_remote, Path(config_with_remote.vault_path)
         )
         assert success is True
@@ -825,7 +851,7 @@ class TestLastPushStateFile:
 
         mock_subprocess.side_effect = side_effect
         # Should not raise even with no state_dir
-        success, _, _, _ = git_commit(
+        success, _, _, _, _ = git_commit(
             config_with_remote, Path(config_with_remote.vault_path), state_dir=None
         )
         assert success is True

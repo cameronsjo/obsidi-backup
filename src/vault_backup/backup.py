@@ -7,6 +7,7 @@ import logging
 import re
 import subprocess
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +35,16 @@ class BackupResult:
     file_count: int = 0
     changed_files: list[str] | None = None
     error: str | None = None
+    # None when no push was attempted (no commit, or no remote configured)
+    push_ok: bool | None = None
+
+
+@dataclass(frozen=True)
+class UnpushedCommits:
+    """Local commits that the git remote does not have."""
+
+    count: int
+    oldest_timestamp: float | None = None
 
 
 def run_cmd(
@@ -212,11 +223,64 @@ def _get_current_branch(vault_path: Path) -> str | None:
     return result.stdout.strip()
 
 
-def _pull_rebase(vault_path: Path, branch: str) -> bool:
+def get_head(vault_path: Path) -> str | None:
+    """Get the current HEAD commit ID."""
+    result = run_cmd(["git", "rev-parse", "HEAD"], cwd=vault_path, check=False)
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def get_remote_head(vault_path: Path) -> str | None:
+    """Get the last known commit ID of the current branch on ``origin``."""
+    branch = _get_current_branch(vault_path)
+    result = run_cmd(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+        cwd=vault_path,
+        check=False,
+    )
+    return result.stdout.strip() or None
+
+
+def git_fetch(vault_path: Path) -> None:
+    """Update the remote-tracking branches of ``origin``."""
+    result = run_cmd(["git", "fetch", "origin"], cwd=vault_path, check=False)
+    if result.returncode != 0:
+        log.warning("Git fetch failed", extra={"stderr": result.stderr.strip()})
+
+
+def get_unpushed_commits(vault_path: Path) -> UnpushedCommits | None:
+    """Find commits on HEAD that no ``origin`` remote-tracking branch contains.
+
+    Works offline: it reads the refs left by the last push or fetch. Returns
+    None when git cannot tell (e.g. no commits yet). Ages use the author date,
+    which a rebase keeps.
+    """
+    try:
+        result = run_cmd(
+            ["git", "log", "--format=%at", "HEAD", "--not", "--remotes=origin"],
+            cwd=vault_path,
+            check=False,
+        )
+    except OSError:
+        log.warning("Could not run git to count unpushed commits", exc_info=True)
+        return None
+    if result.returncode != 0:
+        return None
+    timestamps = [int(line) for line in result.stdout.split()]
+    return UnpushedCommits(
+        count=len(timestamps),
+        oldest_timestamp=min(timestamps, default=None),
+    )
+
+
+def _pull_rebase(
+    vault_path: Path, branch: str, on_conflict: Callable[[], None] | None = None
+) -> bool:
     """Pull and rebase local commits on top of remote.
 
-    On conflict, aborts the rebase to restore the pre-rebase state.
-    Returns True if rebase succeeded.
+    On conflict, aborts the rebase to restore the pre-rebase state and calls
+    *on_conflict*. Returns True if rebase succeeded.
     """
     log.info("Pulling remote changes with rebase", extra={"branch": branch})
     result = run_cmd(
@@ -230,16 +294,30 @@ def _pull_rebase(vault_path: Path, branch: str) -> bool:
         "Pull rebase failed, aborting rebase",
         extra={"stderr": result.stderr.strip()},
     )
-    run_cmd(["git", "rebase", "--abort"], cwd=vault_path, check=False)
+    # The abort only succeeds if a rebase had started, i.e. the pull got past
+    # the fetch and the dirty-tree check and then stopped on a conflict.
+    abort = run_cmd(["git", "rebase", "--abort"], cwd=vault_path, check=False)
+    if abort.returncode == 0 and on_conflict is not None:
+        on_conflict()
     return False
 
 
-def git_push(config: Config, vault_path: Path) -> bool:
+def git_push(
+    config: Config,
+    vault_path: Path,
+    state_dir: Path | None = None,
+    *,
+    rebase: bool = True,
+    on_conflict: Callable[[], None] | None = None,
+) -> bool:
     """Push commits to configured remote with pull-rebase retry.
 
     When the remote is ahead (e.g. other writers pushed), this will
     pull-rebase local commits on top before retrying the push.
     Failure is non-fatal — restic backup still captures vault state.
+
+    If state_dir is provided, writes a ``last_push`` state file on success.
+    With ``rebase=False``, makes a single plain push attempt.
     """
     if config.dry_run:
         log.info("[DRY RUN] Would push to remote", extra={"remote_url": config.git_remote_url})
@@ -254,6 +332,8 @@ def git_push(config: Config, vault_path: Path) -> bool:
 
         if result.returncode == 0:
             log.info("Push completed")
+            if state_dir is not None:
+                _write_state(state_dir / "last_push", str(int(datetime.now(UTC).timestamp())))
             return True
 
         log.warning(
@@ -261,12 +341,15 @@ def git_push(config: Config, vault_path: Path) -> bool:
             extra={"stderr": result.stderr.strip(), "attempt": attempt},
         )
 
+        if not rebase:
+            return False
+
         if attempt < _MAX_PUSH_ATTEMPTS:
             branch = _get_current_branch(vault_path)
             if not branch:
                 log.warning("Could not determine current branch, skipping pull-rebase")
                 return False
-            if not _pull_rebase(vault_path, branch):
+            if not _pull_rebase(vault_path, branch, on_conflict):
                 return False
 
     log.warning("Git push failed after all retries", extra={"max_attempts": _MAX_PUSH_ATTEMPTS})
@@ -275,10 +358,11 @@ def git_push(config: Config, vault_path: Path) -> bool:
 
 def git_commit(
     config: Config, vault_path: Path, state_dir: Path | None = None
-) -> tuple[bool, str, str, list[str]]:
+) -> tuple[bool, str, str, list[str], bool | None]:
     """Stage and commit all changes.
 
-    Returns (success, summary, commit_message, changed_files).
+    Returns (success, summary, commit_message, changed_files, push_ok), where
+    push_ok is None if no push was attempted.
 
     If state_dir is provided, writes a ``last_push`` state file on successful push.
     """
@@ -305,7 +389,7 @@ def git_commit(
     changed_files = get_changed_files(vault_path)
     if not changed_files:
         log.info("No changes to commit after staging")
-        return False, "", "", []
+        return False, "", "", [], None
 
     stats = get_changes_summary(vault_path)
     log.info("Changes staged", extra={"file_count": len(changed_files), "stats": stats})
@@ -321,31 +405,47 @@ def git_commit(
     if config.dry_run:
         log.info("[DRY RUN] Would commit", extra={"commit_message": commit_msg})
         run_cmd(["git", "reset", "HEAD"], cwd=vault_path, check=False)
-        return True, stats, commit_msg, changed_files
+        return True, stats, commit_msg, changed_files, None
 
     # Commit
     result = run_cmd(["git", "commit", "-m", commit_msg], cwd=vault_path, check=False)
     if result.returncode != 0:
         log.error("Git commit failed", extra={"stderr": result.stderr.strip()})
-        return False, stats, "", changed_files
+        return False, stats, "", changed_files, None
 
     log.info("Commit created", extra={"commit_message": commit_msg.split("\n")[0]})
 
     # Push to remote if configured (non-fatal)
-    if config.git_remote_url:
-        push_ok = git_push(config, vault_path)
-        if push_ok and state_dir is not None:
-            _write_state(state_dir / "last_push", str(int(datetime.now(UTC).timestamp())))
+    push_ok = git_push(config, vault_path, state_dir) if config.git_remote_url else None
 
-    return True, stats, commit_msg, changed_files
+    return True, stats, commit_msg, changed_files, push_ok
+
+
+# restic >= 0.17 exits with this code only when the repository does not exist
+_RESTIC_EXIT_NO_REPOSITORY = 10
+
+
+def check_restic_repository() -> bool:
+    """Check that the restic repository can be read, logging why if it cannot."""
+    result = run_cmd(["restic", "snapshots", "--quiet"], check=False)
+    if result.returncode == 0:
+        return True
+
+    extra = {
+        "exit_code": result.returncode,
+        "stderr": next(iter(result.stderr.strip().splitlines()), ""),
+    }
+    if result.returncode == _RESTIC_EXIT_NO_REPOSITORY:
+        log.warning("Restic repository not initialized", extra=extra)
+    else:
+        log.warning("Restic unreachable or failed", extra=extra)
+    return False
 
 
 def restic_backup(config: Config, vault_path: Path) -> bool:
     """Backup vault to restic repository."""
-    # Check if repo is initialized
-    result = run_cmd(["restic", "snapshots", "--quiet"], check=False)
-    if result.returncode != 0:
-        log.warning("Restic repository not initialized, skipping backup")
+    if not check_restic_repository():
+        log.warning("Skipping restic backup")
         return False
 
     if config.dry_run:
@@ -377,6 +477,14 @@ def restic_backup(config: Config, vault_path: Path) -> bool:
     # Parse snapshot ID from restic output
     snapshot_id = _parse_snapshot_id(result.stdout)
     log.info("Restic backup completed", extra={"snapshot_id": snapshot_id})
+    return True
+
+
+def backup_restic_and_record(config: Config, vault_path: Path, state_dir: Path) -> bool:
+    """Run the restic backup and write ``last_backup`` if it succeeds."""
+    if not restic_backup(config, vault_path):
+        return False
+    _write_state(state_dir / "last_backup", str(int(datetime.now(UTC).timestamp())))
     return True
 
 
@@ -497,7 +605,7 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         return BackupResult(success=True)
 
     # Git commit (state_dir passed so last_push is written on successful push)
-    commit_success, changes_summary, commit_msg, changed_files = git_commit(
+    commit_success, changes_summary, commit_msg, changed_files, push_ok = git_commit(
         config, vault_path, state_dir=state_dir
     )
     if not commit_success and changes_summary:
@@ -515,7 +623,7 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         _write_state(state_dir / "last_commit", str(int(datetime.now(UTC).timestamp())))
 
     # Restic backup
-    if not restic_backup(config, vault_path):
+    if not backup_restic_and_record(config, vault_path, state_dir):
         return BackupResult(
             success=False,
             commit_created=commit_success,
@@ -525,10 +633,8 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
             file_count=len(changed_files),
             changed_files=changed_files,
             error="Restic backup failed",
+            push_ok=push_ok,
         )
-
-    # Update state
-    _write_state(state_dir / "last_backup", str(int(datetime.now(UTC).timestamp())))
 
     # Prune (non-fatal if it fails)
     restic_prune(config)
@@ -538,6 +644,7 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         extra={
             "commit_created": commit_success,
             "changes_summary": changes_summary,
+            "push_ok": push_ok,
         },
     )
     return BackupResult(
@@ -548,4 +655,5 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         commit_message=commit_msg,
         file_count=len(changed_files),
         changed_files=changed_files,
+        push_ok=push_ok,
     )

@@ -13,6 +13,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vault_backup.backup import get_unpushed_commits
+
 if TYPE_CHECKING:
     from vault_backup.config import Config
 
@@ -103,6 +105,16 @@ class HealthState:
             if seconds_since_backup > 86400 and last_change_ts and last_change_ts > last_backup_ts:
                 status = "unhealthy"
 
+        # Derive push state from git itself, so it survives restarts
+        unpushed = None
+        push = "disabled"
+        if self.config.git_remote_url:
+            push = "unknown"
+            unpushed = get_unpushed_commits(Path(self.config.vault_path))
+            if unpushed is not None:
+                push = "pending" if unpushed.count else "ok"
+        oldest_unpushed = unpushed.oldest_timestamp if unpushed else None
+
         return {
             "status": status,
             "sync_pipeline_status": sync_pipeline_status,
@@ -110,6 +122,12 @@ class HealthState:
             "last_change_detected_at": self._timestamp_to_iso(last_change_detected),
             "last_commit_at": self._timestamp_to_iso(last_commit),
             "last_push_at": self._timestamp_to_iso(last_push),
+            "push": push,
+            "unpushed_commits": unpushed.count if unpushed else None,
+            "oldest_unpushed_commit_at": self._timestamp_to_iso(oldest_unpushed),
+            "seconds_since_oldest_unpushed_commit": (
+                int(now - oldest_unpushed) if oldest_unpushed is not None else None
+            ),
             "last_restic_snapshot_at": self._timestamp_to_iso(last_restic_snapshot),
             "pipeline_stale_threshold_seconds": threshold,
             "seconds_since_watcher_event": seconds_since_watcher_event,
