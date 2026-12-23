@@ -25,7 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed `git push` was reported as a successful backup and tried again only
   after the next vault change. It now sends a warning notification and is
   retried at startup and every 15 minutes until the remote has every commit,
-  with a daily warning once a commit has been unpushed for a day (#18).
+  with a daily warning once a commit has been unpushed for a day. If
+  a retry pulls in remote changes, restic runs too, and a failure there sends
+  an error and is retried (#18).
 - Every restic failure was logged as "Restic repository not initialized". That
   message is now kept for restic's exit code 10 (repository does not exist).
   Other failures log "Restic unreachable or failed", and both include the exit

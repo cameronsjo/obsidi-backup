@@ -18,6 +18,8 @@ from vault_backup.backup import (
     get_unpushed_commits,
     git_fetch,
     git_push,
+    is_snapshot_owed,
+    mark_snapshot_owed,
 )
 
 if TYPE_CHECKING:
@@ -73,6 +75,7 @@ class PushRetrier:
         # (local HEAD, remote HEAD) of the last rebase that conflicted
         self._conflict: tuple[str | None, str | None] | None = None
         self._last_reminder: float | None = None
+        self._last_snapshot_alert: float | None = None
 
     def start(self) -> None:
         """Start the retry thread. Does nothing when pushing is disabled."""
@@ -98,32 +101,61 @@ class PushRetrier:
             self._stop.wait(self.interval)
 
     def retry_once(self) -> None:
-        """Push if local commits are missing from the remote."""
+        """Push commits missing from the remote, then run restic if it is owed."""
         if not self._lock.acquire(blocking=False):
             log.info("Backup in progress, skipping push retry")
             return
         try:
-            unpushed = get_unpushed_commits(self.vault_path)
-            if unpushed is None or unpushed.count == 0:
-                return
-            log.info("Retrying push", extra={"unpushed_commits": unpushed.count})
-            head = get_head(self.vault_path)
-            pushed = git_push(
-                self.config,
-                self.vault_path,
-                self.state_dir,
-                rebase=self._may_rebase(),
-                on_conflict=self._remember_conflict,
+            stuck = self._push_leftovers()
+            snapshot_failed = is_snapshot_owed(self.state_dir) and not backup_restic_and_record(
+                self.config, self.vault_path, self.state_dir
             )
-            if get_head(self.vault_path) != head:
-                # The rebase brought in remote changes. The watcher's own run will
-                # find nothing to commit and skip restic, so snapshot them here.
-                log.info("Remote changes pulled in, running restic backup")
-                backup_restic_and_record(self.config, self.vault_path, self.state_dir)
         finally:
             self._lock.release()
-        if not pushed:
-            self._remind(unpushed)
+        if stuck is not None:
+            self._remind(stuck)
+        if snapshot_failed:
+            self._alert_snapshot_failed()
+        else:
+            self._last_snapshot_alert = None
+
+    def _push_leftovers(self) -> UnpushedCommits | None:
+        """Push unpushed commits. Returns them if the push failed."""
+        unpushed = get_unpushed_commits(self.vault_path)
+        if unpushed is None or unpushed.count == 0:
+            return None
+        log.info("Retrying push", extra={"unpushed_commits": unpushed.count})
+        head = get_head(self.vault_path)
+        pushed = git_push(
+            self.config,
+            self.vault_path,
+            self.state_dir,
+            rebase=self._may_rebase(),
+            on_conflict=self._remember_conflict,
+        )
+        if get_head(self.vault_path) != head:
+            # The rebase brought in remote changes. The watcher's own run will
+            # find nothing to commit and skip restic, so a snapshot is owed.
+            log.info("Remote changes pulled in, restic backup needed")
+            mark_snapshot_owed(self.state_dir)
+        return None if pushed else unpushed
+
+    def _alert_snapshot_failed(self) -> None:
+        """Send an error for a failed owed snapshot, at most once a day."""
+        now = time.time()
+        if (
+            self._last_snapshot_alert is not None
+            and now - self._last_snapshot_alert < _REMINDER_SECONDS
+        ):
+            return
+        self._last_snapshot_alert = now
+        self._notifier.error(
+            "Vault Backup Failed",
+            "**Restic backup failed**\n"
+            "Changes pulled from the git remote are not in restic yet. "
+            f"Retrying every {PUSH_RETRY_SECONDS // 60} minutes.\n"
+            "Check container logs for details.",
+        )
 
     def _may_rebase(self) -> bool:
         """Return False if rebasing would only repeat the last conflict.

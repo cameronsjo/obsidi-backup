@@ -212,6 +212,9 @@ def generate_title(config: Config, body_excerpt: str) -> str | None:
 
 _MAX_PUSH_ATTEMPTS = 3
 
+# State file: "true" while restic still has to capture pulled-in changes
+SNAPSHOT_OWED = "snapshot_owed"
+
 
 def _get_current_branch(vault_path: Path) -> str | None:
     """Get the current branch name."""
@@ -481,11 +484,28 @@ def restic_backup(config: Config, vault_path: Path) -> bool:
 
 
 def backup_restic_and_record(config: Config, vault_path: Path, state_dir: Path) -> bool:
-    """Run the restic backup and write ``last_backup`` if it succeeds."""
+    """Run the restic backup and update the state files if it succeeds.
+
+    Any successful snapshot also settles one owed by an earlier push retry.
+    """
     if not restic_backup(config, vault_path):
         return False
     _write_state(state_dir / "last_backup", str(int(datetime.now(UTC).timestamp())))
+    _write_state(state_dir / SNAPSHOT_OWED, "false")
     return True
+
+
+def is_snapshot_owed(state_dir: Path) -> bool:
+    """Return True if a push retry pulled in changes restic has not captured."""
+    try:
+        return (state_dir / SNAPSHOT_OWED).read_text().strip() == "true"
+    except OSError:
+        return False
+
+
+def mark_snapshot_owed(state_dir: Path) -> None:
+    """Record that restic must run even without a vault change."""
+    _write_state(state_dir / SNAPSHOT_OWED, "true")
 
 
 def _parse_snapshot_id(restic_output: str) -> str | None:

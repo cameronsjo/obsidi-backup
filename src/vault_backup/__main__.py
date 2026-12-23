@@ -101,6 +101,7 @@ def initialize_state_dir(state_dir: Path) -> None:
         "last_watcher_event": "0",
         "last_push": "0",
         "pending_changes": "false",
+        "snapshot_owed": "false",
     }
 
     for name, value in defaults.items():

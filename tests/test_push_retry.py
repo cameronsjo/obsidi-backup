@@ -374,6 +374,78 @@ class TestPushRetrier:
         thread.assert_not_called()
 
 
+class TestOwedSnapshot:
+    @pytest.fixture()
+    def restic(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+        mock = MagicMock(return_value=False)
+        monkeypatch.setattr(backup, "restic_backup", mock)
+        return mock
+
+    @pytest.fixture()
+    def diverged(self, tmp_vault: Path, other_writer: Path) -> None:
+        commit(tmp_vault, "a.md", "x")
+        commit(other_writer, "b.md", "y")
+        git(other_writer, "push", "origin", "HEAD")
+
+    @pytest.mark.usefixtures("diverged")
+    def test_failure_alerts_and_is_retried_with_nothing_unpushed(
+        self, retrier: PushRetrier, tmp_vault: Path, tmp_state_dir: Path, restic: MagicMock
+    ) -> None:
+        retrier.retry_once()
+        assert get_unpushed_commits(tmp_vault).count == 0
+        assert not (tmp_state_dir / "last_backup").exists()
+        retrier._notifier.error.assert_called_once()
+
+        retrier.retry_once()
+        assert restic.call_count == 2
+        retrier._notifier.error.assert_called_once()  # no repeat within a day
+        retrier._last_snapshot_alert -= 86400
+        retrier.retry_once()
+        assert retrier._notifier.error.call_count == 2
+
+        restic.return_value = True
+        retrier.retry_once()
+        retrier.retry_once()
+        assert restic.call_count == 4  # settled, so the last tick did not run it
+        assert (tmp_state_dir / "last_backup").exists()
+
+    @pytest.mark.usefixtures("diverged")
+    def test_survives_restart(
+        self, retrier: PushRetrier, config: Config, tmp_state_dir: Path, restic: MagicMock
+    ) -> None:
+        retrier.retry_once()
+        PushRetrier(config, tmp_state_dir, threading.Lock(), MagicMock()).retry_once()
+        assert restic.call_count == 2
+
+
+class TestRunWiring:
+    def test_starts_retrier_and_backs_up_under_its_lock(
+        self, config: Config, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        retrier, watcher = MagicMock(), MagicMock()
+        monkeypatch.setattr(main_module.Config, "from_env", lambda: config)
+        monkeypatch.setattr(main_module, "PushRetrier", retrier)
+        monkeypatch.setattr(main_module, "VaultWatcher", watcher)
+        for name in ("validate_environment", "check_restic", "HealthServer", "signal"):
+            monkeypatch.setattr(main_module, name, MagicMock())
+        held = []
+
+        main_module._run()
+        retrier.return_value.start.assert_called_once()
+
+        lock = retrier.call_args.args[2]
+
+        def fake_backup(*_: object) -> BackupResult:
+            held.append(lock.locked())
+            return BackupResult(success=True)
+
+        monkeypatch.setattr(main_module, "run_backup", fake_backup)
+        on_changes = watcher.call_args.args[1]
+        on_changes()
+        assert held == [True]
+        assert not lock.locked()
+
+
 class TestBackupTurn:
     def test_backup_proceeds_when_lock_is_stuck(self) -> None:
         lock = threading.Lock()
