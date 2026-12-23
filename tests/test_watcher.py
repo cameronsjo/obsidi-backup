@@ -385,6 +385,21 @@ class TestUnbackedSince:
         after = (tmp_state_dir / "unbacked_since").read_text()
         assert (after != before) is restarted
 
+    def test_later_write_in_open_batch_restarts_cleared_clock(self, tmp_state_dir: Path) -> None:
+        """Steady edits postpone the next run, so the clock cannot wait for it."""
+        mark = tmp_state_dir / "unbacked_since"
+        handler = DebouncedHandler(
+            debounce_seconds=60, on_changes=MagicMock(), state_dir=tmp_state_dir
+        )
+        event = MagicMock(is_directory=False, event_type="modified", src_path="/vault/a.md")
+        try:
+            handler.on_any_event(event)
+            mark.write_text("0")  # an earlier run finishes and clears the clock
+            handler.on_any_event(event)
+        finally:
+            handler.cancel()
+        assert mark.read_text() != "0"
+
 
 class TestVaultWatcher:
     def test_creates_handler_and_observer(self, default_config: Config) -> None:
