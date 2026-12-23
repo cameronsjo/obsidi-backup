@@ -148,7 +148,7 @@ The sidecar never aborts a rebase or merge that is already in progress in the va
 2. Run `git add` on each note you fixed or changed. Don't use `git add -A`, which would also commit your `EXCLUDED_PATHS` (`.claude` by default).
 3. Run `git rebase --continue`, and repeat from step 1 if it stops again.
 
-If git still says "You must edit all merge conflicts", a tracked file in an excluded path has probably changed. Set it aside with `git stash push -- .claude` and continue. Once the rebase has finished, bring back only that path:
+If git still says "You must edit all merge conflicts", a tracked file in an excluded path has probably changed. Set it aside with `git stash push -- .claude` and continue. Once the rebase has finished, run `git status -- .claude`. If it lists a modified or deleted file, that file has changed since the stash: keep a copy of the current version, because the next command replaces it. Then bring back only that path:
 
 ```bash
 git restore --source='stash@{0}' -- .claude && git stash drop
