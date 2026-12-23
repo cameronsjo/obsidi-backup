@@ -56,7 +56,7 @@ Guide the user through their first interaction with the product:
    ```
 2. The watcher will start monitoring the vault. Make a change to any file in the vault.
 3. After the debounce period (default 5 minutes), a git commit and restic backup will trigger.
-4. Check the health endpoint at `http://localhost:8080/health` to verify status.
+4. Check the health endpoint at `http://localhost:8080/health/deep` to verify status (503 is expected until the first backup completes).
 
 For Docker, use the Quick Start compose snippet from `README.md` and run `docker exec vault-backup restic init` to initialize the repository on first run.
 
@@ -68,7 +68,7 @@ Point the user to the most important files for understanding the project:
 - `src/vault_backup/watcher.py` - File system monitoring with watchdog and path-segment ignore patterns
 - `src/vault_backup/backup.py` - Git commit, restic backup, LLM commit message generation
 - `src/vault_backup/config.py` - Frozen dataclass configuration loaded from environment variables
-- `src/vault_backup/health.py` - HTTP `/health` and `/ready` endpoints
+- `src/vault_backup/health.py` - HTTP `/health`, `/health/deep`, `/ready` and `/status` endpoints
 - `src/vault_backup/ui.py` - htmx-powered web UI at `/ui` for browsing snapshots and restoring files
 - `Dockerfile` - Alpine-based multi-arch container image
 - `pyproject.toml` - Project metadata, dependencies, ruff/pytest config

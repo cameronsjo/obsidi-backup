@@ -1,0 +1,134 @@
+"""Tests for how a backup run keeps the ``*_since`` clocks that /health/deep reads."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from vault_backup.__main__ import initialize_state_dir
+from vault_backup.backup import git_commit, run_backup
+from vault_backup.config import Config
+
+MODULE = "vault_backup.backup"
+LONG_AGO = "1000"
+
+
+def _run(config: Config, state: Path, *, changes: bool, commit: bool = True, restic: bool = True):
+    with (
+        patch(f"{MODULE}.has_changes", return_value=changes),
+        patch(f"{MODULE}.git_commit", return_value=(commit, "1 file", "msg", ["a.md"])),
+        patch(f"{MODULE}.restic_backup", return_value=restic),
+        patch(f"{MODULE}.restic_prune"),
+    ):
+        return run_backup(config, state)
+
+
+class TestUnbackedSince:
+    @pytest.fixture(autouse=True)
+    def _waiting_change(self, tmp_state_dir: Path) -> None:
+        (tmp_state_dir / "unbacked_since").write_text(LONG_AGO)
+        (tmp_state_dir / "last_change").write_text(LONG_AGO)
+
+    def test_cleared_by_full_backup(self, default_config: Config, tmp_state_dir: Path) -> None:
+        _run(default_config, tmp_state_dir, changes=True)
+        assert (tmp_state_dir / "unbacked_since").read_text() == "0"
+
+    @pytest.mark.parametrize(("commit", "restic"), [(False, True), (True, False)])
+    def test_kept_when_a_leg_fails(
+        self, default_config: Config, tmp_state_dir: Path, commit: bool, restic: bool
+    ) -> None:
+        _run(default_config, tmp_state_dir, changes=True, commit=commit, restic=restic)
+        assert (tmp_state_dir / "unbacked_since").read_text() == LONG_AGO
+
+    def test_cleared_when_nothing_to_back_up(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        """A run that finds a clean tree, e.g. after a gitignored file was touched."""
+        _run(default_config, tmp_state_dir, changes=False)
+        assert (tmp_state_dir / "unbacked_since").read_text() == "0"
+
+    def test_broken_git_is_not_a_clean_tree(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        """The vault here is not a git repository, so the real `git status` fails."""
+        with pytest.raises(subprocess.CalledProcessError):
+            run_backup(default_config, tmp_state_dir)
+        assert (tmp_state_dir / "unbacked_since").read_text() == LONG_AGO
+
+    def test_clean_tree_after_restic_failure_is_still_unbacked(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        _run(default_config, tmp_state_dir, changes=True, restic=False)
+        _run(default_config, tmp_state_dir, changes=False)
+        assert (tmp_state_dir / "unbacked_since").read_text() == LONG_AGO
+
+    def test_change_during_run_keeps_waiting(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        during = str(int(time.time()) + 5)
+        (tmp_state_dir / "last_change").write_text(during)
+        _run(default_config, tmp_state_dir, changes=True)
+        assert (tmp_state_dir / "unbacked_since").read_text() == during
+
+
+class TestUnpushedSince:
+    @pytest.mark.parametrize(
+        ("before", "push_ok", "cleared"),
+        [("0", False, False), (LONG_AGO, False, False), (LONG_AGO, True, True)],
+    )
+    def test_tracks_push_result(
+        self,
+        default_config: Config,
+        tmp_state_dir: Path,
+        before: str,
+        push_ok: bool,
+        cleared: bool,
+    ) -> None:
+        mark = tmp_state_dir / "unpushed_since"
+        mark.write_text(before)
+        config = replace(default_config, git_remote_url="git@example.com:v.git")
+        with (
+            patch(f"{MODULE}.run_cmd") as run_cmd,
+            patch(f"{MODULE}.get_changed_files", return_value=["a.md"]),
+            patch(f"{MODULE}.get_changes_summary", return_value="1 file"),
+            patch(f"{MODULE}.git_push", return_value=push_ok),
+        ):
+            run_cmd.return_value.returncode = 0
+            git_commit(config, Path(config.vault_path), state_dir=tmp_state_dir)
+        assert (mark.read_text() == "0") is cleared
+        assert (tmp_state_dir / "last_commit").exists()
+        if before == LONG_AGO and not push_ok:
+            assert mark.read_text() == LONG_AGO  # a repeat failure keeps the first time
+
+
+class TestInitializeStateDir:
+    @pytest.mark.parametrize(("last_backup", "expected"), [("500", LONG_AGO), ("2000", "0")])
+    def test_upgrade_carries_over_waiting_change(
+        self, tmp_state_dir: Path, last_backup: str, expected: str
+    ) -> None:
+        (tmp_state_dir / "last_change").write_text(LONG_AGO)
+        (tmp_state_dir / "last_backup").write_text(last_backup)
+        initialize_state_dir(tmp_state_dir)
+        assert (tmp_state_dir / "unbacked_since").read_text() == expected
+
+    @pytest.mark.parametrize(
+        ("last_push", "expected"),
+        [("0", "5000"), ("4000", "5000"), ("4999", "0"), ("5001", "0")],
+    )
+    def test_upgrade_carries_over_unpushed_commit(
+        self, tmp_state_dir: Path, last_push: str, expected: str
+    ) -> None:
+        (tmp_state_dir / "last_commit").write_text("5000")
+        (tmp_state_dir / "last_push").write_text(last_push)
+        initialize_state_dir(tmp_state_dir)
+        assert (tmp_state_dir / "unpushed_since").read_text() == expected
+
+    def test_restart_keeps_existing_clock(self, tmp_state_dir: Path) -> None:
+        (tmp_state_dir / "unbacked_since").write_text(LONG_AGO)
+        initialize_state_dir(tmp_state_dir)
+        assert (tmp_state_dir / "unbacked_since").read_text() == LONG_AGO

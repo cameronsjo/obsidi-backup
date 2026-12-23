@@ -14,9 +14,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Symmetric protection for two-writer vaults: if `.claude/` (or any other
   client-owned dotfolder) disappears from the server's working tree, the
   deletion is no longer recorded into the backup commit stream.
+- `/health/deep` endpoint: answers 503 when a change has waited over 24 hours
+  for a commit and restic snapshot, when a commit has waited over 24 hours to be
+  pushed, or when no backup is on record after one debounce period.
+
+### Changed
+
+- The container `HEALTHCHECK` now probes `/health/deep`, so a container whose
+  backups are failing is marked unhealthy. `/health` stays a liveness probe that
+  always answers 200. A new install is marked unhealthy from one debounce period
+  after startup until its first backup completes.
 
 ### Fixed
 
+- `sync_pipeline_status` stayed `healthy` with the sync client stopped whenever
+  anything read the vault. Only writes now refresh `last_watcher_event`, and
+  git's own files under `.git/` no longer count.
+- `status` in `/health` and `/status` was `healthy` with no backup on record. It
+  is now `unknown` once the service has been up longer than one debounce period.
+- `status` turned `unhealthy` on the first edit after a quiet day, before the
+  backup had a chance to run, and after touching a file git ignores. It now
+  measures how long a change has been waiting.
+- A backup run in which `git status` failed was treated as "no changes" and
+  reported success. It now fails and sends the error notification.
 - `restic prune` never succeeded after a killed run: stale repository locks
   were never cleared. `restic unlock` (never `--remove-all`) now runs before
   `restic backup` and before forget/prune, and the lock holder is logged if
@@ -27,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Watcher re-triggered a backup every debounce period: watchdog >= 5 emits
   read-only `opened` / `closed_no_write` events, and the backup run's own
   `git status` / `git add` reads produced them. These events no longer
-  schedule a backup (they still refresh `last_watcher_event`). Raised the
+  schedule a backup. Raised the
   `watchdog` floor to 5.
 - Reap orphaned git subprocesses with tini as the container's PID 1, avoiding
   zombie accumulation during long-running backups.

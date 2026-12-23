@@ -13,10 +13,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from vault_backup.state import read_timestamp
+
 if TYPE_CHECKING:
     from vault_backup.config import Config
 
 log = logging.getLogger(__name__)
+
+# A change or commit left waiting longer than this makes its check unhealthy
+BACKUP_STALE_SECONDS = 86400
 
 # Global reference to current health state (updated by main loop)
 _health_state: HealthState | None = None
@@ -50,16 +55,8 @@ class HealthState:
         # Check Obsidian sync state
         sync_state = self._read_sync_state(vault_path)
 
-        # Determine health status
-        status = "healthy"
-        if last_backup:
-            seconds_since_backup = now - last_backup
-            # Unhealthy if no backup in 24 hours and we've had changes
-            if seconds_since_backup > 86400 and last_change and last_change > last_backup:
-                status = "unhealthy"
-
         return {
-            "status": status,
+            "status": self._backup_status(now),
             "last_commit": self._timestamp_to_iso(last_commit),
             "last_backup": self._timestamp_to_iso(last_backup),
             "last_change": self._timestamp_to_iso(last_change),
@@ -94,17 +91,8 @@ class HealthState:
             else:
                 sync_pipeline_status = "healthy"
 
-        # Determine overall status (mirrors /health liveness logic)
-        last_backup_ts = last_restic_snapshot
-        last_change_ts = last_change_detected
-        status = "healthy"
-        if last_backup_ts:
-            seconds_since_backup = now - last_backup_ts
-            if seconds_since_backup > 86400 and last_change_ts and last_change_ts > last_backup_ts:
-                status = "unhealthy"
-
         return {
-            "status": status,
+            "status": self._backup_status(now),
             "sync_pipeline_status": sync_pipeline_status,
             "last_watcher_event_at": self._timestamp_to_iso(last_watcher_event),
             "last_change_detected_at": self._timestamp_to_iso(last_change_detected),
@@ -118,13 +106,51 @@ class HealthState:
             "upstream_heartbeat": None,
         }
 
+    def to_deep_dict(self) -> dict[str, Any]:
+        """Generate the /health/deep payload: are backups actually working?
+
+        ``status`` is ``healthy`` only when every check is healthy or disabled.
+        """
+        now = time.time()
+        checks = {"backup": self._backup_status(now), "push": self._push_status(now)}
+        failing = [value for value in checks.values() if value not in ("healthy", "disabled")]
+        return {
+            "status": "unhealthy" if "unhealthy" in failing else (failing or ["healthy"])[0],
+            "checks": checks,
+            "uptime_seconds": int(now - self.start_time),
+        }
+
+    def _backup_status(self, now: float) -> str:
+        """Status of the commit and restic legs.
+
+        A failed commit ends the run before restic, so one clock covers both.
+        """
+        state_dir = Path(self.config.state_dir)
+        unbacked_since = self._read_timestamp(state_dir / "unbacked_since")
+        if unbacked_since and now - unbacked_since > BACKUP_STALE_SECONDS:
+            return "unhealthy"
+        # No record of any backup: a fresh install, or a wiped or unmounted state
+        # dir. Allow one debounce period, then stop claiming to be healthy.
+        if (
+            not self._read_timestamp(state_dir / "last_backup")
+            and now - self.start_time > self.config.debounce_seconds
+        ):
+            return "unknown"
+        return "healthy"
+
+    def _push_status(self, now: float) -> str:
+        """Status of the git push leg, ``disabled`` when no remote is configured."""
+        if not self.config.git_remote_url:
+            return "disabled"
+        unpushed_since = self._read_timestamp(Path(self.config.state_dir) / "unpushed_since")
+        if unpushed_since and now - unpushed_since > BACKUP_STALE_SECONDS:
+            return "unhealthy"
+        return "healthy"
+
     @staticmethod
     def _read_timestamp(path: Path) -> float | None:
         """Read timestamp from state file."""
-        try:
-            return float(path.read_text().strip())
-        except (FileNotFoundError, ValueError):
-            return None
+        return read_timestamp(path)
 
     @staticmethod
     def _read_bool(path: Path) -> bool:
@@ -181,6 +207,8 @@ class HealthHandler(BaseHTTPRequestHandler):
         """Handle GET requests."""
         if self.path in ("/health", "/health/"):
             self._send_health()
+        elif self.path in ("/health/deep", "/health/deep/"):
+            self._send_health_deep()
         elif self.path in ("/ready", "/ready/"):
             self._send_ready()
         elif self.path in ("/status", "/status/"):
@@ -189,7 +217,7 @@ class HealthHandler(BaseHTTPRequestHandler):
             self._send_not_found()
 
     def _send_health(self) -> None:
-        """Send liveness health response (back-compat thin wrapper)."""
+        """Send liveness response: 200 while the process serves, whatever the body says."""
         with _health_state_lock:
             state = _health_state
         if state is None:
@@ -205,6 +233,22 @@ class HealthHandler(BaseHTTPRequestHandler):
             indent=2,
         ).encode()
         self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_health_deep(self) -> None:
+        """Send backup health: 200 only when backups are working, else 503."""
+        with _health_state_lock:
+            state = _health_state
+        if state is None:
+            self._send_error(503, "Health state not initialized")
+            return
+
+        data = state.to_deep_dict()
+        body = json.dumps(data, indent=2).encode()
+        self.send_response(200 if data["status"] == "healthy" else 503)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

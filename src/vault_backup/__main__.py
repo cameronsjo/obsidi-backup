@@ -16,6 +16,7 @@ from vault_backup.backup import BackupResult, run_backup
 from vault_backup.config import Config
 from vault_backup.health import HealthServer
 from vault_backup.notify import Notifier
+from vault_backup.state import read_timestamp
 from vault_backup.ui import RestoreHandler
 from vault_backup.watcher import VaultWatcher
 
@@ -105,6 +106,21 @@ def initialize_state_dir(state_dir: Path) -> None:
         state_file = state_dir / name
         if not state_file.exists():
             state_file.write_text(value)
+
+    # State written before these clocks existed may already hold a change that was
+    # never backed up or pushed; carry it over rather than starting clean.
+    unbacked_since = state_dir / "unbacked_since"
+    if not unbacked_since.exists():
+        last_change = read_timestamp(state_dir / "last_change") or 0
+        last_backup = read_timestamp(state_dir / "last_backup") or 0
+        unbacked_since.write_text(str(int(last_change)) if last_change > last_backup else "0")
+
+    unpushed_since = state_dir / "unpushed_since"
+    if not unpushed_since.exists():
+        last_commit = read_timestamp(state_dir / "last_commit") or 0
+        last_push = read_timestamp(state_dir / "last_push") or 0
+        # last_commit used to be written just after last_push, hence the margin
+        unpushed_since.write_text(str(int(last_commit)) if last_commit > last_push + 60 else "0")
 
 
 def validate_vault(vault_path: Path) -> None:

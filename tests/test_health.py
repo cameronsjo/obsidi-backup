@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from http.server import HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -46,10 +47,39 @@ class TestHealthState:
         old_backup = now - 100_000  # >24h ago
         (tmp_state_dir / "last_backup").write_text(str(old_backup))
         (tmp_state_dir / "last_change").write_text(str(now))  # Recent change
+        (tmp_state_dir / "unbacked_since").write_text(str(now - 90_000))
 
         state = HealthState(config=default_config)
-        result = state.to_dict()
-        assert result["status"] == "unhealthy"
+        assert state.to_dict()["status"] == "unhealthy"
+        assert state.to_status_dict()["status"] == "unhealthy"
+
+    def test_healthy_on_first_change_after_quiet_day(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        """The backup for a fresh change has not had its chance yet."""
+        now = time.time()
+        (tmp_state_dir / "last_backup").write_text(str(now - 100_000))
+        (tmp_state_dir / "last_change").write_text(str(now))
+        (tmp_state_dir / "unbacked_since").write_text(str(now))
+        assert HealthState(config=default_config).to_dict()["status"] == "healthy"
+
+    @pytest.mark.parametrize("last_backup", [None, "0"])
+    @pytest.mark.parametrize(("uptime", "expected"), [(0, "healthy"), (60, "unknown")])
+    def test_missing_backup_is_unknown_after_debounce(
+        self,
+        default_config: Config,
+        tmp_state_dir: Path,
+        last_backup: str | None,
+        uptime: int,
+        expected: str,
+    ) -> None:
+        """A wiped (None) or freshly initialized ("0") state dir must not read healthy."""
+        if last_backup is not None:
+            (tmp_state_dir / "last_backup").write_text(last_backup)
+        config = replace(default_config, debounce_seconds=30)
+        state = HealthState(config=config, start_time=time.time() - uptime)
+        assert state.to_dict()["status"] == expected
+        assert state.to_status_dict()["status"] == expected
 
     def test_healthy_when_stale_backup_but_no_changes(
         self, default_config: Config, tmp_state_dir: Path
@@ -204,6 +234,84 @@ class TestHealthHandler:
             assert exc_info.value.code == 500
         finally:
             server.shutdown()
+
+
+class TestHealthDeep:
+    """/health/deep must fail by status code; /health must not."""
+
+    @staticmethod
+    def _get(config: Config | None, path: str, uptime: int = 60) -> tuple[int, dict]:
+        import urllib.error
+        import urllib.request
+        import vault_backup.health as health_mod
+
+        health_mod._health_state = (
+            HealthState(config=config, start_time=time.time() - uptime) if config else None
+        )
+        server = HTTPServer(("127.0.0.1", 0), HealthHandler)
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            resp = urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}{path}")
+            return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read())
+        finally:
+            server.shutdown()
+            server.server_close()
+            health_mod._health_state = None
+
+    def test_200_when_backups_work(self, default_config: Config, tmp_state_dir: Path) -> None:
+        (tmp_state_dir / "last_backup").write_text(str(time.time()))
+        for path in ("/health/deep", "/health/deep/"):
+            code, body = self._get(default_config, path)
+            assert code == 200
+            assert body["status"] == "healthy"
+            assert body["checks"] == {"backup": "healthy", "push": "disabled"}
+
+    def test_503_when_change_waits_over_a_day(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        (tmp_state_dir / "last_backup").write_text(str(time.time() - 100_000))
+        (tmp_state_dir / "unbacked_since").write_text(str(time.time() - 90_000))
+        code, body = self._get(default_config, "/health/deep")
+        assert code == 503
+        assert body["status"] == body["checks"]["backup"] == "unhealthy"
+
+        # Liveness stays 200 so an orchestrator does not restart over a failed backup
+        code, body = self._get(default_config, "/health")
+        assert code == 200
+        assert body["status"] == "unhealthy"
+
+    def test_503_when_no_backup_on_record(self, default_config: Config) -> None:
+        code, body = self._get(default_config, "/health/deep")
+        assert code == 503
+        assert body["status"] == "unknown"
+
+    @pytest.mark.parametrize(
+        ("remote", "waiting", "code", "push"),
+        [
+            ("git@example.com:v.git", 90_000, 503, "unhealthy"),
+            ("git@example.com:v.git", 60, 200, "healthy"),
+            (None, 90_000, 200, "disabled"),
+        ],
+    )
+    def test_push_leg(
+        self,
+        default_config: Config,
+        tmp_state_dir: Path,
+        remote: str | None,
+        waiting: int,
+        code: int,
+        push: str,
+    ) -> None:
+        (tmp_state_dir / "last_backup").write_text(str(time.time()))
+        (tmp_state_dir / "unpushed_since").write_text(str(time.time() - waiting))
+        got, body = self._get(replace(default_config, git_remote_url=remote), "/health/deep")
+        assert got == code
+        assert body["checks"]["push"] == push
+
+    def test_503_when_not_initialized(self) -> None:
+        assert self._get(None, "/health/deep")[0] == 503
 
 
 class TestHealthServer:
