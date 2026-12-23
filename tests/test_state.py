@@ -77,6 +77,17 @@ class TestUnbackedSince:
         assert (tmp_state_dir / "unbacked_since").read_text() == during
 
 
+class TestLateWriteInBatch:
+    def test_failed_run_restarts_a_cleared_clock(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        """An earlier run cleared the clock before a later write in the same batch."""
+        (tmp_state_dir / "unbacked_since").write_text("0")
+        (tmp_state_dir / "last_change").write_text(LONG_AGO)
+        _run(default_config, tmp_state_dir, changes=True, commit=False)
+        assert float((tmp_state_dir / "unbacked_since").read_text()) > time.time() - 60
+
+
 class TestOverlappingRuns:
     def test_change_handled_by_second_run_does_not_stay_waiting(
         self, default_config: Config, tmp_state_dir: Path
@@ -203,6 +214,7 @@ class TestInitializeStateDir:
         [
             (True, "0", "5000"),
             (True, "4000", "5000"),
+            (True, "4970", "5000"),
             (True, "4999", "0"),
             (True, "5001", "0"),
             (False, "0", "0"),

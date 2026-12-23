@@ -56,7 +56,7 @@ Guide the user through their first interaction with the product:
    ```
 2. The watcher will start monitoring the vault. Make a change to any file in the vault.
 3. After the debounce period (default 5 minutes), a git commit and restic backup will trigger.
-4. Check the health endpoint at `http://localhost:8080/health/deep` to verify status (503 is expected until the first backup completes).
+4. Check the health endpoint at `http://localhost:8080/health/deep` to verify status (200 during the first debounce period does not confirm a backup; after that, 503 is expected until the first backup completes).
 
 For Docker, use the Quick Start compose snippet from `README.md` and run `docker exec vault-backup restic init` to initialize the repository on first run.
 

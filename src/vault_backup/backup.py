@@ -423,10 +423,10 @@ def _write_state(path: Path, value: str) -> None:
         log.warning("Failed to write state file", extra={"path": str(path)}, exc_info=True)
 
 
-def _mark_state_since(path: Path) -> None:
+def _mark_state_since(path: Path, timestamp: int | None = None) -> None:
     """Start the clock in a ``*_since`` state file, logging on failure."""
     try:
-        mark_since(path, int(datetime.now(UTC).timestamp()))
+        mark_since(path, timestamp or int(datetime.now(UTC).timestamp()))
     except OSError:
         log.exception("Failed to write state file", extra={"path": str(path)})
 
@@ -565,6 +565,11 @@ def _run_backup(config: Config, state_dir: Path) -> BackupResult:
     vault_path = Path(config.vault_path)
     run_started = int(datetime.now(UTC).timestamp())
     log.info("Starting backup run", extra={"vault_path": str(vault_path)})
+
+    # A run means a change is waiting. The watcher marks only the start of a
+    # batch, so an earlier run may have cleared the clock before a later write in
+    # the same batch. Mark it again here in case this run fails.
+    _mark_state_since(state_dir / "unbacked_since", run_started)
 
     if not has_changes(vault_path):
         log.info("No changes to backup")

@@ -120,8 +120,8 @@ def initialize_state_dir(state_dir: Path, *, has_remote: bool = False) -> None:
         last_commit = read_timestamp(state_dir / "last_commit") or 0
         last_push = read_timestamp(state_dir / "last_push") or 0
         # Without a remote nothing was ever due to be pushed. last_commit used to be
-        # written just after last_push, hence the margin.
-        unpushed = has_remote and last_commit > last_push + 60
+        # written right after last_push, up to a second later, hence the margin.
+        unpushed = has_remote and last_commit > last_push + 5
         unpushed_since.write_text(str(int(last_commit)) if unpushed else "0")
 
 
