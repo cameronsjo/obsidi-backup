@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import subprocess
+import threading
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _USER_AGENT = f"ObsidianBackup/{__version__}"
+
+# Each debounce fires on its own thread, so one can come due during a long run
+_run_lock = threading.Lock()
 
 
 @dataclass
@@ -547,7 +551,17 @@ def restic_prune(config: Config) -> bool:
 
 
 def run_backup(config: Config, state_dir: Path) -> BackupResult:
-    """Run full backup: git commit + restic backup + prune."""
+    """Run full backup: git commit + restic backup + prune.
+
+    Runs one at a time. An overlapping call waits, so state files are always
+    written by the newest run last.
+    """
+    with _run_lock:
+        return _run_backup(config, state_dir)
+
+
+def _run_backup(config: Config, state_dir: Path) -> BackupResult:
+    """Run full backup. The caller holds ``_run_lock``."""
     vault_path = Path(config.vault_path)
     run_started = int(datetime.now(UTC).timestamp())
     log.info("Starting backup run", extra={"vault_path": str(vault_path)})

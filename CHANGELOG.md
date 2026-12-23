@@ -23,7 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The container `HEALTHCHECK` now probes `/health/deep`, so a container whose
   backups are failing is marked unhealthy. `/health` stays a liveness probe that
   always answers 200. A new install is marked unhealthy from one debounce period
-  after startup until its first backup completes.
+  after startup until its first backup completes. So is a container recreated
+  without a volume for `STATE_DIR`, including on this upgrade, until the next
+  vault change is backed up: mount one at `/app/state`. If Docker Swarm or
+  autoheal restarts your unhealthy containers, override `HEALTHCHECK` to probe
+  `/health`.
 
 ### Fixed
 
@@ -37,6 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measures how long a change has been waiting.
 - A backup run in which `git status` failed was treated as "no changes" and
   reported success. It now fails and sends the error notification.
+- Backup runs no longer overlap when a change arrives during a long backup. The
+  later run waits for the earlier one.
 - `restic prune` never succeeded after a killed run: stale repository locks
   were never cleared. `restic unlock` (never `--remove-all`) now runs before
   `restic backup` and before forget/prune, and the lock holder is logged if

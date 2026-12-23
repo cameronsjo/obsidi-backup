@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -74,6 +75,42 @@ class TestUnbackedSince:
         (tmp_state_dir / "last_change").write_text(during)
         _run(default_config, tmp_state_dir, changes=True)
         assert (tmp_state_dir / "unbacked_since").read_text() == during
+
+
+class TestOverlappingRuns:
+    def test_change_handled_by_second_run_does_not_stay_waiting(
+        self, default_config: Config, tmp_state_dir: Path
+    ) -> None:
+        """A gitignored file touched during a long restic run must not leave the clock on."""
+        mark = tmp_state_dir / "unbacked_since"
+        restic_running, finish_restic = threading.Event(), threading.Event()
+        dirty = iter([True, False])
+
+        def slow_restic(*_: object) -> bool:
+            restic_running.set()
+            return finish_restic.wait(5)
+
+        with (
+            patch(f"{MODULE}.has_changes", side_effect=lambda _: next(dirty)),
+            patch(f"{MODULE}.git_commit", return_value=(True, "1 file", "msg", ["a.md"])),
+            patch(f"{MODULE}.restic_backup", side_effect=slow_restic),
+            patch(f"{MODULE}.restic_prune"),
+        ):
+            args = (default_config, tmp_state_dir)
+            first = threading.Thread(target=run_backup, args=args)
+            first.start()
+            assert restic_running.wait(5)
+
+            (tmp_state_dir / "last_change").write_text(str(int(time.time())))
+            time.sleep(1.1)  # stands in for the debounce; timestamps are whole seconds
+            second = threading.Thread(target=run_backup, args=args)
+            second.start()
+            second.join(0.3)  # without the lock it finishes here, before the first run
+            finish_restic.set()
+            first.join(5)
+            second.join(5)
+
+        assert mark.read_text() == "0"
 
 
 class TestOutsideCommit:
