@@ -278,12 +278,16 @@ def get_unpushed_commits(vault_path: Path) -> UnpushedCommits | None:
 
 
 def _pull_rebase(
-    vault_path: Path, branch: str, on_conflict: Callable[[], None] | None = None
+    vault_path: Path,
+    branch: str,
+    on_conflict: Callable[[], None] | None = None,
+    on_pulled: Callable[[], None] | None = None,
 ) -> bool:
     """Pull and rebase local commits on top of remote.
 
     On conflict, aborts the rebase to restore the pre-rebase state and calls
-    *on_conflict*. Returns True if rebase succeeded.
+    *on_conflict*. On success, calls *on_pulled* before anything else can hang
+    or fail. Returns True if rebase succeeded.
     """
     log.info("Pulling remote changes with rebase", extra={"branch": branch})
     result = run_cmd(
@@ -291,6 +295,8 @@ def _pull_rebase(
     )
     if result.returncode == 0:
         log.info("Pull rebase completed")
+        if on_pulled is not None:
+            on_pulled()
         return True
 
     log.warning(
@@ -312,6 +318,7 @@ def git_push(
     *,
     rebase: bool = True,
     on_conflict: Callable[[], None] | None = None,
+    on_pulled: Callable[[], None] | None = None,
 ) -> bool:
     """Push commits to configured remote with pull-rebase retry.
 
@@ -352,7 +359,7 @@ def git_push(
             if not branch:
                 log.warning("Could not determine current branch, skipping pull-rebase")
                 return False
-            if not _pull_rebase(vault_path, branch, on_conflict):
+            if not _pull_rebase(vault_path, branch, on_conflict, on_pulled):
                 return False
 
     log.warning("Git push failed after all retries", extra={"max_attempts": _MAX_PUSH_ATTEMPTS})

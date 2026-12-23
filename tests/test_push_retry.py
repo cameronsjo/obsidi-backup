@@ -410,6 +410,30 @@ class TestOwedSnapshot:
         assert (tmp_state_dir / "last_backup").exists()
 
     @pytest.mark.usefixtures("diverged")
+    def test_recorded_before_the_push_after_a_rebase(
+        self,
+        retrier: PushRetrier,
+        tmp_state_dir: Path,
+        restic: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """That push can hang until the container restarts."""
+        real, pushes = backup.run_cmd, []
+
+        def killed_in_second_push(cmd: list[str], **kwargs: object) -> object:
+            if cmd[:2] == ["git", "push"]:
+                pushes.append(cmd)
+                if len(pushes) == 2:
+                    raise KeyboardInterrupt
+            return real(cmd, **kwargs)
+
+        monkeypatch.setattr(backup, "run_cmd", killed_in_second_push)
+        with pytest.raises(KeyboardInterrupt):
+            retrier.retry_once()
+        restic.assert_not_called()
+        assert backup.is_snapshot_owed(tmp_state_dir)
+
+    @pytest.mark.usefixtures("diverged")
     def test_survives_restart(
         self, retrier: PushRetrier, config: Config, tmp_state_dir: Path, restic: MagicMock
     ) -> None:

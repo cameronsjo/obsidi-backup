@@ -126,18 +126,23 @@ class PushRetrier:
             return None
         log.info("Retrying push", extra={"unpushed_commits": unpushed.count})
         head = get_head(self.vault_path)
+
+        def note_pulled_changes() -> None:
+            # The rebase brought in remote changes. The watcher's own run will
+            # find nothing to commit and skip restic, so a snapshot is owed.
+            # Recorded before the next push, which could hang until a restart.
+            if get_head(self.vault_path) != head:
+                log.info("Remote changes pulled in, restic backup needed")
+                mark_snapshot_owed(self.state_dir)
+
         pushed = git_push(
             self.config,
             self.vault_path,
             self.state_dir,
             rebase=self._may_rebase(),
             on_conflict=self._remember_conflict,
+            on_pulled=note_pulled_changes,
         )
-        if get_head(self.vault_path) != head:
-            # The rebase brought in remote changes. The watcher's own run will
-            # find nothing to commit and skip restic, so a snapshot is owed.
-            log.info("Remote changes pulled in, restic backup needed")
-            mark_snapshot_owed(self.state_dir)
         return None if pushed else unpushed
 
     def _alert_snapshot_failed(self) -> None:
