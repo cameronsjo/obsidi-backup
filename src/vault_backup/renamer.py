@@ -37,6 +37,8 @@ def sanitize_title(raw: str, max_chars: int = 120) -> str:
     Removes the characters ``/ \\ : * ? " < > |`` and ASCII control chars
     (0x00–0x1f), collapses any remaining whitespace runs (including tabs and
     newlines) to a single space, strips leading/trailing space, and truncates.
+    Leading dots, and any spaces between or after them, are stripped too: a
+    dotfile is hidden in Obsidian.  Returns ``""`` when nothing is left.
 
     Whitespace is collapsed *before* control chars are stripped so that tabs
     and newlines are treated as whitespace (→ space) rather than deleted silently.
@@ -45,6 +47,8 @@ def sanitize_title(raw: str, max_chars: int = 120) -> str:
     cleaned = _WHITESPACE.sub(" ", raw).strip()
     # Then: remove illegal filename chars and remaining control chars
     cleaned = _ILLEGAL_CHARS.sub("", cleaned).strip()
+    # Last: drop leading dots; removing illegal chars can expose one ("/.x")
+    cleaned = cleaned.lstrip(". ")
     return cleaned[:max_chars]
 
 
@@ -103,6 +107,11 @@ class UntitledRenamer:
         if not self._pattern.match(path.name):
             return None
 
+        # Guard 3: a note in a hidden folder would only get another hidden path
+        if self._in_hidden_folder(path):
+            log.debug("Skipping note in hidden folder: %s", path)
+            return None
+
         # Read file content
         try:
             content = path.read_text(encoding="utf-8")
@@ -149,6 +158,14 @@ class UntitledRenamer:
 
         log.info("Renamed %s → %s", path.name, new_path.name)
         return [old_abs, new_abs]
+
+    def _in_hidden_folder(self, path: Path) -> bool:
+        """Return True if a folder between the vault root and *path* is a dot-folder."""
+        try:
+            relative = path.relative_to(self._config.vault_path)
+        except ValueError:
+            return False
+        return any(part.startswith(".") for part in relative.parent.parts)
 
     def _collision_safe(self, parent: Path, title: str) -> Path:
         """Return a Path that doesn't collide with an existing file.

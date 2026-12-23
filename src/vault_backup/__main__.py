@@ -18,6 +18,7 @@ from vault_backup.config import Config
 from vault_backup.health import HealthServer
 from vault_backup.notify import Notifier
 from vault_backup.push_retry import PUSH_RETRY_SECONDS, PushRetrier, backup_turn
+from vault_backup.state import read_timestamp
 from vault_backup.ui import RestoreHandler
 from vault_backup.watcher import VaultWatcher
 
@@ -88,7 +89,7 @@ def validate_environment() -> None:
     log.info("Environment validated", extra={"restic_repository": repo.split(":")[0] + ":***"})
 
 
-def initialize_state_dir(state_dir: Path) -> None:
+def initialize_state_dir(state_dir: Path, *, has_remote: bool = False) -> None:
     """Create state directory and initialize state files."""
     state_dir.mkdir(parents=True, exist_ok=True)
     log.info("State directory initialized", extra={"state_dir": str(state_dir)})
@@ -108,6 +109,23 @@ def initialize_state_dir(state_dir: Path) -> None:
         state_file = state_dir / name
         if not state_file.exists():
             state_file.write_text(value)
+
+    # State written before these clocks existed may already hold a change that was
+    # never backed up or pushed; carry it over rather than starting clean.
+    unbacked_since = state_dir / "unbacked_since"
+    if not unbacked_since.exists():
+        last_change = read_timestamp(state_dir / "last_change") or 0
+        last_backup = read_timestamp(state_dir / "last_backup") or 0
+        unbacked_since.write_text(str(int(last_change)) if last_change > last_backup else "0")
+
+    unpushed_since = state_dir / "unpushed_since"
+    if not unpushed_since.exists():
+        last_commit = read_timestamp(state_dir / "last_commit") or 0
+        last_push = read_timestamp(state_dir / "last_push") or 0
+        # Without a remote nothing was ever due to be pushed. last_commit used to be
+        # written right after last_push, up to a second later, hence the margin.
+        unpushed = has_remote and last_commit > last_push + 5
+        unpushed_since.write_text(str(int(last_commit)) if unpushed else "0")
 
 
 def validate_vault(vault_path: Path) -> None:
@@ -355,7 +373,7 @@ def _run() -> None:
     state_dir = Path(config.state_dir)
     vault_path = Path(config.vault_path)
 
-    initialize_state_dir(state_dir)
+    initialize_state_dir(state_dir, has_remote=bool(config.git_remote_url))
     validate_vault(vault_path)
     initialize_git(config)
     check_restic()

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.observers import Observer
 
 from vault_backup.config import Config
 from vault_backup.watcher import DebouncedHandler, VaultWatcher
@@ -83,8 +86,8 @@ class TestDebouncedHandlerEvents:
         handler.on_any_event(event)
         assert handler._timer is None
         assert handler._event_count == 0
-        # Liveness still means "any event"
-        assert (tmp_state_dir / "last_watcher_event").exists()
+        # Any reader emits these, so they do not prove the upstream writer is alive
+        assert not (tmp_state_dir / "last_watcher_event").exists()
 
     @pytest.mark.parametrize("event_type", ["modified", "created", "closed", "moved"])
     def test_write_events_still_schedule_backup(
@@ -286,8 +289,8 @@ class TestWatcherEventSignalSplit:
         assert (tmp_state_dir / "last_change").read_text().strip() == "0"
         assert handler._pending is False
 
-    def test_git_segment_ignored_but_watcher_event_recorded(self, tmp_state_dir: Path) -> None:
-        """Events under .git are filtered for commits but still recorded as watcher activity."""
+    def test_git_segment_updates_neither_signal(self, tmp_state_dir: Path) -> None:
+        """`git status`/`git fetch` write under .git, so those events are not upstream activity."""
         handler = DebouncedHandler(
             debounce_seconds=60,
             on_changes=MagicMock(),
@@ -301,12 +304,86 @@ class TestWatcherEventSignalSplit:
         event.event_type = "created"
         handler.on_any_event(event)
 
-        # Watcher event recorded
-        assert (tmp_state_dir / "last_watcher_event").exists()
-        assert (tmp_state_dir / "last_watcher_event").read_text().strip() != "0"
-        # But last_change NOT updated (commit filter still applies)
+        assert not (tmp_state_dir / "last_watcher_event").exists()
         assert (tmp_state_dir / "last_change").read_text().strip() == "0"
         assert handler._pending is False
+
+    def test_real_readers_do_not_refresh_but_a_write_does(
+        self, tmp_vault: Path, tmp_state_dir: Path
+    ) -> None:
+        """With real filesystem events, reads and `git status` leave the signal alone."""
+
+        def git(*args: str) -> None:
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@local", *args],
+                cwd=tmp_vault, check=True, capture_output=True,
+            )
+
+        note = tmp_vault / "note.md"
+        note.write_text("one")
+        git("init")
+        git("add", "-A")
+        git("commit", "-m", "init")
+
+        seen: list[str] = []
+
+        class Recorder(FileSystemEventHandler):
+            def on_any_event(self, event: FileSystemEvent) -> None:
+                seen.append(event.src_path)
+
+        handler = DebouncedHandler(
+            debounce_seconds=60, on_changes=MagicMock(), state_dir=tmp_state_dir
+        )
+        observer = Observer()
+        # Recorder and handler share one emitter, so both see the same events
+        observer.schedule(handler, str(tmp_vault), recursive=True)
+        observer.schedule(Recorder(), str(tmp_vault), recursive=True)
+        stamp = tmp_state_dir / "last_watcher_event"
+
+        def wait_for(condition) -> None:
+            deadline = time.time() + 5
+            while not condition() and time.time() < deadline:
+                time.sleep(0.05)
+            assert condition()
+
+        observer.start()
+        try:
+            time.sleep(0.3)  # let events from the setup writes drain
+            stamp.unlink(missing_ok=True)
+            seen.clear()
+
+            note.read_text()
+            git("status")
+            wait_for(lambda: any(".git/index.lock" in path for path in seen))
+            time.sleep(0.3)
+            assert not stamp.exists()
+
+            note.write_text("two")
+            wait_for(stamp.exists)
+        finally:
+            handler.cancel()
+            observer.stop()
+            observer.join(timeout=5)
+
+
+class TestUnbackedSince:
+    """The watcher starts the clock on a waiting change and never restarts it."""
+
+    @pytest.mark.parametrize(("before", "restarted"), [("0", True), ("12345", False)])
+    def test_new_batch_marks_only_when_clear(
+        self, tmp_state_dir: Path, before: str, restarted: bool
+    ) -> None:
+        (tmp_state_dir / "unbacked_since").write_text(before)
+        handler = DebouncedHandler(
+            debounce_seconds=60, on_changes=MagicMock(), state_dir=tmp_state_dir
+        )
+        event = MagicMock(is_directory=False, event_type="modified", src_path="/vault/a.md")
+        try:
+            handler.on_any_event(event)
+        finally:
+            handler.cancel()
+        after = (tmp_state_dir / "unbacked_since").read_text()
+        assert (after != before) is restarted
 
 
 class TestVaultWatcher:

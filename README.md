@@ -20,7 +20,7 @@ Obsidian Sync is great, but it's not a backup. This container provides:
 - **File watching** - Real-time monitoring with configurable debounce
 - **Git versioning** - Auto-commits with AI-generated or timestamp messages
 - **Cloud backup** - Restic to Azure, S3, B2, SFTP, or local storage
-- **Health endpoint** - HTTP `/health` for monitoring and orchestration
+- **Health endpoint** - HTTP `/health/deep` answers 503 when backups stop working
 - **Configurable retention** - Customize daily, weekly, monthly snapshots
 - **Notifications** - Discord, Slack, or generic webhooks
 - **Dry run mode** - Test configuration without making changes
@@ -45,8 +45,12 @@ services:
       DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL}
     volumes:
       - /path/to/your/vault:/vault
+      - vault-backup-state:/app/state
     ports:
       - "8080:8080"
+
+volumes:
+  vault-backup-state:
 ```
 
 After starting, initialize the restic repository:
@@ -80,7 +84,7 @@ docker exec vault-backup restic init
 │                      │                                      │
 └──────────────────────┼──────────────────────────────────────┘
                        ▼
-                  :8080/health
+                  :8080/health/deep
 ```
 
 **Flow:**
@@ -194,7 +198,35 @@ curl http://localhost:8080/health
 }
 ```
 
-Thin liveness wrapper. `status` is `unhealthy` when there are pending changes and no backup in 24+ hours. Safe to use as a Kubernetes/Docker liveness probe.
+Always answers `200` while the process is serving, **even when `status` is not `healthy`**. Use it as a Kubernetes liveness probe, where a failure restarts the process. Don't use it to find out whether backups work: use `/health/deep`.
+
+### `/health/deep` — are backups working?
+
+```bash
+curl -i http://localhost:8080/health/deep
+```
+
+```json
+{
+  "status": "healthy",
+  "checks": {
+    "backup": "healthy",
+    "push": "disabled"
+  },
+  "uptime_seconds": 3600
+}
+```
+
+Answers `200` when every check is `healthy` or `disabled`, and `503` otherwise, so monitors that read only the status code see a failure. The container's built-in `HEALTHCHECK` uses it.
+
+- `backup` — `unhealthy` when a change has waited more than 24 hours for a commit and restic snapshot. `unknown` when no backup is on record and the service has been up longer than `DEBOUNCE_SECONDS`.
+- `push` — `unhealthy` when a commit has waited more than 24 hours to reach `GIT_REMOTE_URL`. `disabled` when no remote is set. A manual `git push` doesn't clear it; the next pushed commit does.
+
+A new install reports `unknown` (`503`) from one debounce period after startup until its first backup completes. Keep `STATE_DIR` on a volume, or a recreated container does the same until the next vault change is backed up. In `DRY_RUN` mode, simulated backups count as backups.
+
+It only knows about changes the watcher saw. A stopped sync client, edits made while the container was down, or a mount that sends no inotify events (such as NFS) leave it `healthy`. Watch `sync_pipeline_status` as well.
+
+If something restarts unhealthy containers for you (Docker Swarm, autoheal), override the container's `HEALTHCHECK` to probe `/health`. A restart discards the pending debounce timer and can interrupt a long first backup, so repeated restarts can stop backups from ever running.
 
 ### `/status` — full pipeline signal
 
@@ -225,9 +257,9 @@ curl http://localhost:8080/status
 
 `sync_pipeline_status` detects when the upstream sync process (e.g. obsidi-headless) has gone silent, even if no commit-worthy changes have arrived:
 
-- `healthy` — watcher has seen filesystem activity within the threshold window
-- `stale` — no filesystem activity for longer than `PIPELINE_STALE_THRESHOLD_SECONDS` (default 2h). The upstream writer has likely stopped.
-- `unknown` — service just started, no events recorded yet
+- `healthy` — something wrote to the vault within the threshold window. Reads and git's own files under `.git/` don't count.
+- `stale` — no writes for longer than `PIPELINE_STALE_THRESHOLD_SECONDS` (default 2h). The upstream writer has likely stopped.
+- `unknown` — no writes recorded yet
 
 The key insight: even when the vault is content-quiet, `obsidi-headless`'s `ob sync --continuous` writes ephemeral metadata files (`.obsidian/workspace.json`, lockfiles) at sub-hour cadence. If watcher events stop arriving, the sync process has almost certainly crashed — not just "nothing to sync."
 
@@ -250,12 +282,19 @@ The key insight: even when the vault is content-quiet, `obsidi-headless`'s `ob s
     - "[STATUS] == 200"
     - "[BODY].sync_pipeline_status == healthy"
     - "[BODY].push == ok"  # only if you set GIT_REMOTE_URL
+
+- name: obsidi-backup-health
+  url: http://obsidi-backup:8080/health/deep
+  interval: 5m
+  conditions:
+    - "[STATUS] == 200"
 ```
 
-**Status values:**
+**`status` values** in `/health` and `/status`, the same as the `backup` check above:
 
 - `healthy` - Everything working normally
-- `unhealthy` - Changes pending but no backup in 24+ hours
+- `unhealthy` - A change has waited 24+ hours for a backup
+- `unknown` - No backup on record after the first debounce period
 
 ## Notifications
 
@@ -348,7 +387,7 @@ volumes:
 ### No backups happening
 
 1. Check if debounce period elapsed (default 5 minutes)
-2. Verify health endpoint: `curl http://localhost:8080/health`
+2. Check backup health: `curl http://localhost:8080/health/deep`
 3. Check container logs: `docker logs vault-backup`
 
 ### AI commit messages not working

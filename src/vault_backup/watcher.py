@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Callable
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from vault_backup.state import mark_since
+
 if TYPE_CHECKING:
     from vault_backup.config import Config
     from vault_backup.hooks import HookRegistry
@@ -35,7 +37,8 @@ class DebouncedHandler(FileSystemEventHandler):
 
     # Read-only inotify events (emitted by watchdog >= 5). The backup run itself
     # reads vault files (git status/add), which emits these; counting them
-    # re-triggers a backup after every run. They still refresh last_watcher_event.
+    # re-triggers a backup after every run. Any reader of the vault emits them too,
+    # so they say nothing about the upstream writer.
     IGNORE_EVENT_TYPES = {"opened", "closed_no_write"}
 
     def __init__(
@@ -87,15 +90,19 @@ class DebouncedHandler(FileSystemEventHandler):
         if event.is_directory:
             return
 
-        # Record every non-directory event BEFORE the ignore filter.
-        # This gives us a signal that the upstream writer (obsidi-headless) is
-        # alive even when it only writes ephemeral metadata that we filter out
-        # for commit purposes (workspace.json, .git internals, etc.).
-        (self.state_dir / "last_watcher_event").write_text(str(int(time.time())))
-
-        # Read-only events (our own git/restic reads) prove liveness but are not changes.
+        # Read-only events are neither changes nor proof that the upstream writer
+        # is alive: any process reading the vault emits them.
         if event.event_type in self.IGNORE_EVENT_TYPES:
             return
+
+        # Record write events BEFORE the ignore filter. This gives us a signal
+        # that the upstream writer (obsidi-headless) is alive even when it only
+        # writes ephemeral metadata that we filter out for commit purposes
+        # (workspace.json, .trash). Git internals are excluded: `git status` and
+        # `git fetch` write there (index.lock, FETCH_HEAD), so a monitor running
+        # git would otherwise keep the signal fresh with the sync client stopped.
+        if ".git" not in Path(event.src_path).parts:
+            (self.state_dir / "last_watcher_event").write_text(str(int(time.time())))
 
         if self._should_ignore(event.src_path):
             return
@@ -153,6 +160,8 @@ class DebouncedHandler(FileSystemEventHandler):
             if not was_pending:
                 (self.state_dir / "last_change").write_text(str(int(self._last_event_time)))
                 (self.state_dir / "pending_changes").write_text("true")
+                # After last_change: run_backup re-reads it once it has cleared this
+                mark_since(self.state_dir / "unbacked_since", int(self._last_event_time))
                 log.info(
                     "Change detected, backup scheduled in %d seconds",
                     self.debounce_seconds,
