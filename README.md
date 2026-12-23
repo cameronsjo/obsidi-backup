@@ -140,7 +140,11 @@ Plus backend-specific variables (see table above).
 | `GIT_USER_EMAIL` | `backup@local` | Commit author email |
 | `GIT_REMOTE_URL` | - | Git remote to push commits to. Pushing is disabled when unset |
 
-When `GIT_REMOTE_URL` is set, each backup pushes its commit to `origin`. A failed push doesn't stop the restic backup. It sends a warning notification, and the push is retried at startup and every 15 minutes until the remote has every commit. If commits stay unpushed for a day, a warning repeats daily. When `GIT_REMOTE_URL` is unset, the sidecar logs a warning at startup and `/status` reports `"push": "disabled"`.
+When `GIT_REMOTE_URL` is set, each backup pushes its commit to `origin`. A failed push doesn't stop the restic backup. It sends a warning notification, and the push is retried at startup and every 15 minutes until the remote has every commit. If commits stay unpushed for a day, a warning repeats daily.
+
+The sidecar never touches a rebase or merge that is already in progress in the vault, including one left behind if the container was killed partway. Pushes stay off until you finish it with `git rebase --continue` (or `git merge --continue`), or cancel it with `--abort`, in the vault.
+
+When `GIT_REMOTE_URL` is unset, the sidecar logs a warning at startup and `/status` reports `"push": "disabled"`.
 
 #### AI Commit Messages
 

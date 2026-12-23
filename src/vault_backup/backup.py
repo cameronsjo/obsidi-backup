@@ -337,10 +337,11 @@ def _pull_rebase(
     or fail. Returns True if rebase succeeded.
     """
     log.info("Pulling remote changes with rebase", extra={"branch": branch})
+    if not git_fetch(vault_path):
+        return False
+    # Checked after the fetch, which can take long enough for someone to start one
     if is_git_operation_in_progress(vault_path):
         log.warning("A rebase or merge is already in progress, not rebasing")
-        return False
-    if not git_fetch(vault_path):
         return False
     # --fork-point matches what `git pull --rebase` does
     result = run_cmd(
@@ -400,7 +401,7 @@ def git_push(
             log.info("Push completed")
             if state_dir is not None:
                 _write_state(state_dir / "last_push", str(int(datetime.now(UTC).timestamp())))
-                _write_state(state_dir / "unpushed_since", "0")
+                clear_unpushed(state_dir)
             return True
 
         log.warning(
@@ -580,6 +581,11 @@ def is_snapshot_owed(state_dir: Path) -> bool:
         return (state_dir / SNAPSHOT_OWED).read_text().strip() == "true"
     except OSError:
         return False
+
+
+def clear_unpushed(state_dir: Path) -> None:
+    """Record that the remote has every local commit."""
+    _write_state(state_dir / "unpushed_since", "0")
 
 
 def mark_snapshot_owed(state_dir: Path) -> None:

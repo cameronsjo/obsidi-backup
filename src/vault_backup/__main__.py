@@ -301,7 +301,8 @@ def _format_success(result: BackupResult) -> str:
 
 _PUSH_FAILED_TEXT = (
     "The commit could not be pushed to the git remote. "
-    f"Retrying every {PUSH_RETRY_SECONDS // 60} minutes."
+    f"Retrying every {PUSH_RETRY_SECONDS // 60} minutes, "
+    "unless a rebase or merge is unfinished in the vault."
 )
 
 

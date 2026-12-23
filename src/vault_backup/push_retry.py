@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from vault_backup.backup import (
     UnpushedCommits,
     backup_restic_and_record,
+    clear_unpushed,
     get_head,
     get_remote_head,
     get_unpushed_commits,
@@ -122,11 +123,16 @@ class PushRetrier:
     def _push_leftovers(self) -> UnpushedCommits | None:
         """Push unpushed commits. Returns them if the push failed."""
         unpushed = get_unpushed_commits(self.vault_path)
-        if unpushed is None or unpushed.count == 0:
+        if unpushed is None:
             return None
+        # Checked first: partway through a rebase, the count can be 0 too early
         if is_git_operation_in_progress(self.vault_path):
             log.warning("A rebase or merge is in progress in the vault, skipping push retry")
             return unpushed
+        if unpushed.count == 0:
+            # Someone may have pushed by hand, which leaves the push clock running
+            clear_unpushed(self.state_dir)
+            return None
         log.info("Retrying push", extra={"unpushed_commits": unpushed.count})
         head = get_head(self.vault_path)
 

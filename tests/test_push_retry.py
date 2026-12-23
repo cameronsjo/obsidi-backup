@@ -336,6 +336,33 @@ class TestPushRetrier:
         retrier.retry_once()
         assert not (tmp_state_dir / "last_push").exists()
 
+    def test_push_by_hand_clears_the_push_clock(
+        self, retrier: PushRetrier, config: Config, tmp_vault: Path, tmp_state_dir: Path
+    ) -> None:
+        """/health/deep must not stay unhealthy for commits that were pushed."""
+        commit(tmp_vault, "a.md", "x")
+        (tmp_state_dir / "unpushed_since").write_text("1700000000")
+        state = HealthState(config=config)
+        assert state.to_deep_dict()["checks"]["push"] == "unhealthy"
+        git(tmp_vault, "push", "origin", "HEAD")
+        retrier.retry_once()
+        assert state.to_deep_dict()["checks"]["push"] == "healthy"
+
+    def test_unfinished_rebase_does_not_clear_the_push_clock(
+        self, retrier: PushRetrier, tmp_vault: Path, tmp_state_dir: Path, other_writer: Path
+    ) -> None:
+        """Stopped on its first pick, HEAD is the remote's and nothing looks unpushed."""
+        commit(tmp_vault, "note.md", "ours\n")
+        commit(other_writer, "note.md", "theirs\n")
+        git(other_writer, "push", "origin", "HEAD")
+        subprocess.run(
+            ["git", "pull", "--rebase", "origin", "main"], cwd=tmp_vault, capture_output=True
+        )
+        assert get_unpushed_commits(tmp_vault).count == 0
+        (tmp_state_dir / "unpushed_since").write_text("1700000000")
+        retrier.retry_once()
+        assert (tmp_state_dir / "unpushed_since").read_text() == "1700000000"
+
     def test_skips_while_backup_holds_the_lock(self, retrier: PushRetrier, tmp_vault: Path) -> None:
         commit(tmp_vault, "a.md", "x")
         with backup_turn(retrier._lock):
@@ -403,6 +430,28 @@ class TestOperationInProgress:
         assert backup._pull_rebase(tmp_vault, "main") is False
         assert (tmp_vault / "note.md").read_text() == "resolved by hand\n"
         assert (tmp_vault / ".git" / "rebase-merge").exists()
+
+    def test_rebase_started_during_the_fetch_is_not_aborted(
+        self,
+        config: Config,
+        tmp_vault: Path,
+        other_writer: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        commit(tmp_vault, "note.md", "ours\n")
+        commit(other_writer, "note.md", "theirs\n")
+        git(other_writer, "push", "origin", "HEAD")
+
+        def operator_pulls_meanwhile(vault: Path) -> bool:
+            subprocess.run(
+                ["git", "pull", "--rebase", "origin", "main"], cwd=vault, capture_output=True
+            )
+            (vault / "note.md").write_text("resolved by hand\n")
+            return True
+
+        monkeypatch.setattr(backup, "git_fetch", operator_pulls_meanwhile)
+        assert backup._pull_rebase(tmp_vault, "main") is False
+        assert (tmp_vault / "note.md").read_text() == "resolved by hand\n"
 
     @pytest.mark.usefixtures("stopped_rebase")
     def test_retry_does_not_push(
