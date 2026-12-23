@@ -63,12 +63,15 @@ def run_cmd(
     )
 
 
-def has_changes(vault_path: Path) -> bool:
-    """Check if there are uncommitted changes in the vault.
+def has_changes(vault_path: Path, excluded_paths: tuple[str, ...] = ()) -> bool:
+    """Check if there are uncommitted changes in the vault outside *excluded_paths*.
 
     Raises CalledProcessError if git fails: a broken repository is not a clean one.
     """
-    result = run_cmd(["git", "status", "--porcelain"], cwd=vault_path)
+    cmd = ["git", "status", "--porcelain"]
+    if excluded_paths:
+        cmd += ["--", ".", *(f":(exclude){path}" for path in excluded_paths)]
+    result = run_cmd(cmd, cwd=vault_path)
     changed = bool(result.stdout.strip())
     log.debug("Checked for changes", extra={"has_changes": changed})
     return changed
@@ -660,12 +663,13 @@ def _head_is_backed_up(vault_path: Path, state_dir: Path) -> bool:
     return last_commit <= last_backup
 
 
-def settle_unbacked(vault_path: Path, state_dir: Path, started: int) -> None:
+def settle_unbacked(config: Config, vault_path: Path, state_dir: Path, started: int) -> None:
     """Stop the ``unbacked_since`` clock if nothing is waiting to be backed up.
 
     *started* is when the snapshot began; a later change keeps the clock running.
+    Excluded paths are never committed, so they can stay dirty for good.
     """
-    if not has_changes(vault_path) and _head_is_backed_up(vault_path, state_dir):
+    if not has_changes(vault_path, config.excluded_paths) and _head_is_backed_up(vault_path, state_dir):
         _clear_unbacked(state_dir, started)
 
 

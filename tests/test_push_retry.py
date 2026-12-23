@@ -561,10 +561,20 @@ class TestOwedSnapshot:
         assert backup.is_snapshot_owed(tmp_state_dir)
 
     @pytest.mark.usefixtures("diverged")
+    @pytest.mark.parametrize("excluded_dirty", [False, True])
     def test_late_snapshot_stops_the_backup_clock(
-        self, retrier: PushRetrier, config: Config, tmp_state_dir: Path, restic: MagicMock
+        self,
+        retrier: PushRetrier,
+        config: Config,
+        tmp_vault: Path,
+        tmp_state_dir: Path,
+        restic: MagicMock,
+        excluded_dirty: bool,
     ) -> None:
         """/health/deep must recover once restic has the pulled-in files."""
+        if excluded_dirty:
+            (tmp_vault / ".claude").mkdir()
+            (tmp_vault / ".claude" / "settings.json").write_text("{}")
         clock = tmp_state_dir / "unbacked_since"
         retrier.retry_once()
         clock.write_text("1700000000")

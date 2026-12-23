@@ -140,7 +140,7 @@ class PushRetrier:
             return False
         # The watcher's run for these files may have been before this snapshot,
         # and left the clock running because restic did not have them yet
-        settle_unbacked(self.vault_path, self.state_dir, started)
+        settle_unbacked(self.config, self.vault_path, self.state_dir, started)
         return True
 
     def _alert_snapshot_failed(self) -> None:

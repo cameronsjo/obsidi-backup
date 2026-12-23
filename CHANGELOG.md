@@ -46,8 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from running. Both now time out after 30 minutes and count as failed.
 - A failed push could abort a rebase that was already in progress in the vault
   and discard its uncommitted conflict resolution. It is now left alone.
-  Pushes stay off until it is completed with `git rebase --continue` or
-  `--abort` in the vault, also when a killed run left it behind.
+  Pushes stay off until it is finished with `git rebase --continue` in the
+  vault, also when a killed run left it behind. Don't use `--abort`: it
+  removes notes that backups committed since the rebase stopped.
 - Every restic failure was logged as "Restic repository not initialized". That
   message is now kept for restic's exit code 10 (repository does not exist).
   Other failures log "Restic unreachable or failed", and both include the exit

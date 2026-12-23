@@ -142,7 +142,9 @@ Plus backend-specific variables (see table above).
 
 When `GIT_REMOTE_URL` is set, each backup pushes its commit to `origin`. A failed push doesn't stop the restic backup. It sends a warning notification, and the push is retried at startup and every 15 minutes until the remote has every commit. If commits stay unpushed for a day, a warning repeats daily.
 
-The sidecar never touches a rebase or merge that is already in progress in the vault, including one left behind if the container was killed partway. Pushes stay off until you finish it with `git rebase --continue` (or `git merge --continue`), or cancel it with `--abort`, in the vault.
+The sidecar never aborts a rebase or merge that is already in progress in the vault, including a rebase left behind if the container was killed partway. Pushes stay off until it is finished, but backups keep committing whatever is in the vault, conflict markers included. To finish a rebase, fix any conflict markers in your notes, then run `git add -A` and `git rebase --continue` in the vault.
+
+> **Warning:** Don't run `git rebase --abort` here. It removes every note and edit committed since the rebase stopped from the vault. If you have to abort, save those commits first with `git branch rebase-backup`.
 
 When `GIT_REMOTE_URL` is unset, the sidecar logs a warning at startup and `/status` reports `"push": "disabled"`.
 
