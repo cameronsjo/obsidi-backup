@@ -87,7 +87,7 @@ def validate_environment() -> None:
     log.info("Environment validated", extra={"restic_repository": repo.split(":")[0] + ":***"})
 
 
-def initialize_state_dir(state_dir: Path) -> None:
+def initialize_state_dir(state_dir: Path, *, has_remote: bool = False) -> None:
     """Create state directory and initialize state files."""
     state_dir.mkdir(parents=True, exist_ok=True)
     log.info("State directory initialized", extra={"state_dir": str(state_dir)})
@@ -119,8 +119,10 @@ def initialize_state_dir(state_dir: Path) -> None:
     if not unpushed_since.exists():
         last_commit = read_timestamp(state_dir / "last_commit") or 0
         last_push = read_timestamp(state_dir / "last_push") or 0
-        # last_commit used to be written just after last_push, hence the margin
-        unpushed_since.write_text(str(int(last_commit)) if last_commit > last_push + 60 else "0")
+        # Without a remote nothing was ever due to be pushed. last_commit used to be
+        # written just after last_push, hence the margin.
+        unpushed = has_remote and last_commit > last_push + 60
+        unpushed_since.write_text(str(int(last_commit)) if unpushed else "0")
 
 
 def validate_vault(vault_path: Path) -> None:
@@ -350,7 +352,7 @@ def _run() -> None:
     state_dir = Path(config.state_dir)
     vault_path = Path(config.vault_path)
 
-    initialize_state_dir(state_dir)
+    initialize_state_dir(state_dir, has_remote=bool(config.git_remote_url))
     validate_vault(vault_path)
     initialize_git(config)
     check_restic(config)

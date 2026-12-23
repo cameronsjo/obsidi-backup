@@ -440,6 +440,30 @@ def _clear_unbacked(state_dir: Path, run_started: int) -> None:
         _write_state(state_dir / "unbacked_since", str(int(last_change)))
 
 
+def _get_head(vault_path: Path) -> str | None:
+    """Get the current commit hash. None if there is no commit yet."""
+    result = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=vault_path, check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _head_is_backed_up(vault_path: Path, state_dir: Path) -> bool:
+    """Check whether the last restic snapshot covers the current commit.
+
+    A clean tree can still hold a commit restic never saw: one whose backup
+    failed, or one made in the vault by another writer.
+    """
+    try:
+        backed_up_head = (state_dir / "last_backup_head").read_text().strip()
+    except OSError:
+        backed_up_head = ""
+    if backed_up_head:
+        return _get_head(vault_path) == backed_up_head
+    # No hash recorded yet (state from an older version): compare our own times
+    last_commit = read_timestamp(state_dir / "last_commit") or 0
+    last_backup = read_timestamp(state_dir / "last_backup") or 0
+    return last_commit <= last_backup
+
+
 def _restic_unlock_stale() -> None:
     """Remove stale restic locks before a repository operation.
 
@@ -530,10 +554,7 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
 
     if not has_changes(vault_path):
         log.info("No changes to backup")
-        # A clean tree can still hold a commit that restic failed to snapshot
-        last_commit = read_timestamp(state_dir / "last_commit") or 0
-        last_backup = read_timestamp(state_dir / "last_backup") or 0
-        if last_commit <= last_backup:
+        if _head_is_backed_up(vault_path, state_dir):
             _clear_unbacked(state_dir, run_started)
         return BackupResult(success=True)
 
@@ -555,7 +576,9 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         # Update state
         _write_state(state_dir / "last_commit", str(int(datetime.now(UTC).timestamp())))
 
-    # Restic backup
+    # Restic backup. HEAD is read first: a commit landing during the backup may
+    # not be in the snapshot.
+    head = _get_head(vault_path)
     if not restic_backup(config, vault_path):
         return BackupResult(
             success=False,
@@ -570,6 +593,7 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
 
     # Update state
     _write_state(state_dir / "last_backup", str(int(datetime.now(UTC).timestamp())))
+    _write_state(state_dir / "last_backup_head", head or "")
     _clear_unbacked(state_dir, run_started)
 
     # Prune (non-fatal if it fails)

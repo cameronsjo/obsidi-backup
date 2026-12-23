@@ -76,6 +76,51 @@ class TestUnbackedSince:
         assert (tmp_state_dir / "unbacked_since").read_text() == during
 
 
+class TestOutsideCommit:
+    """Real git: a commit made by another writer leaves a clean tree restic never saw."""
+
+    @pytest.fixture()
+    def config(self, default_config: Config) -> Config:
+        self._git(default_config, "init")
+        self._git(default_config, "config", "user.name", "t")
+        self._git(default_config, "config", "user.email", "t@local")
+        return default_config
+
+    @staticmethod
+    def _git(config: Config, *args: str) -> None:
+        subprocess.run(["git", *args], cwd=config.vault_path, check=True, capture_output=True)
+
+    @staticmethod
+    def _run(config: Config, state: Path) -> None:
+        with (
+            patch(f"{MODULE}.restic_backup", return_value=True),
+            patch(f"{MODULE}.restic_prune"),
+        ):
+            run_backup(config, state)
+
+    @pytest.mark.parametrize("outside_commit", [True, False])
+    def test_clock_clears_only_when_head_is_backed_up(
+        self, config: Config, tmp_state_dir: Path, outside_commit: bool
+    ) -> None:
+        note = Path(config.vault_path) / "note.md"
+        mark = tmp_state_dir / "unbacked_since"
+        note.write_text("one")
+        self._run(config, tmp_state_dir)
+        assert mark.read_text() == "0"
+
+        mark.write_text(LONG_AGO)
+        if outside_commit:
+            note.write_text("two")
+            self._git(config, "commit", "-am", "from another writer")
+        self._run(config, tmp_state_dir)
+        assert mark.read_text() == (LONG_AGO if outside_commit else "0")
+
+        # The next change is snapshotted together with the outside commit
+        note.write_text("three")
+        self._run(config, tmp_state_dir)
+        assert mark.read_text() == "0"
+
+
 class TestUnpushedSince:
     @pytest.mark.parametrize(
         ("before", "push_ok", "cleared"),
@@ -117,15 +162,21 @@ class TestInitializeStateDir:
         assert (tmp_state_dir / "unbacked_since").read_text() == expected
 
     @pytest.mark.parametrize(
-        ("last_push", "expected"),
-        [("0", "5000"), ("4000", "5000"), ("4999", "0"), ("5001", "0")],
+        ("has_remote", "last_push", "expected"),
+        [
+            (True, "0", "5000"),
+            (True, "4000", "5000"),
+            (True, "4999", "0"),
+            (True, "5001", "0"),
+            (False, "0", "0"),
+        ],
     )
     def test_upgrade_carries_over_unpushed_commit(
-        self, tmp_state_dir: Path, last_push: str, expected: str
+        self, tmp_state_dir: Path, has_remote: bool, last_push: str, expected: str
     ) -> None:
         (tmp_state_dir / "last_commit").write_text("5000")
         (tmp_state_dir / "last_push").write_text(last_push)
-        initialize_state_dir(tmp_state_dir)
+        initialize_state_dir(tmp_state_dir, has_remote=has_remote)
         assert (tmp_state_dir / "unpushed_since").read_text() == expected
 
     def test_restart_keeps_existing_clock(self, tmp_state_dir: Path) -> None:
