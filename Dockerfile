@@ -46,7 +46,7 @@ ENV STATE_DIR=/app/state
 EXPOSE 8080/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -q --spider http://127.0.0.1:${HEALTH_PORT}/health || exit 1
+    CMD wget -q --spider http://127.0.0.1:${HEALTH_PORT}/health/deep || exit 1
 
 # Run as root to allow git operations on mounted volumes
 # (git safe.directory requires matching ownership or root)

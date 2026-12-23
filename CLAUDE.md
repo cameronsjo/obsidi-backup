@@ -37,7 +37,7 @@ Watchdog (file monitor) -> Debounce (5min) -> Git Commit -> Restic Backup -> Not
 - `watcher.py` - File system monitoring with watchdog, path-segment ignore patterns
 - `backup.py` - Git commit, restic backup, LLM commit messages
 - `config.py` - Frozen dataclass configuration from environment variables
-- `health.py` - HTTP `/health` and `/ready` endpoints with thread-safe state
+- `health.py` - HTTP `/health` (liveness), `/health/deep` (503 when backups are failing), `/ready` and `/status` endpoints with thread-safe state
 - `ui.py` - htmx-powered web UI at `/ui` for browsing snapshots and restoring files
 - `restore.py` - Git and restic restore operations (shared by CLI and UI)
 - `restore_cli.py` - CLI for browsing and restoring (`vault-backup-restore`)

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import subprocess
+import threading
 import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from vault_backup import __version__
+from vault_backup.state import mark_since, read_timestamp
 
 if TYPE_CHECKING:
     from vault_backup.config import Config
@@ -20,6 +22,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _USER_AGENT = f"ObsidianBackup/{__version__}"
+
+# Each debounce fires on its own thread, so one can come due during a long run
+_run_lock = threading.Lock()
 
 
 @dataclass
@@ -45,8 +50,11 @@ def run_cmd(
 
 
 def has_changes(vault_path: Path) -> bool:
-    """Check if there are uncommitted changes in the vault."""
-    result = run_cmd(["git", "status", "--porcelain"], cwd=vault_path, check=False)
+    """Check if there are uncommitted changes in the vault.
+
+    Raises CalledProcessError if git fails: a broken repository is not a clean one.
+    """
+    result = run_cmd(["git", "status", "--porcelain"], cwd=vault_path)
     changed = bool(result.stdout.strip())
     log.debug("Checked for changes", extra={"has_changes": changed})
     return changed
@@ -280,7 +288,8 @@ def git_commit(
 
     Returns (success, summary, commit_message, changed_files).
 
-    If state_dir is provided, writes a ``last_push`` state file on successful push.
+    If state_dir is provided, writes ``last_commit`` after the commit and
+    ``last_push`` after a successful push.
     """
     # Stage all changes, then unstage the configured exclusions. We do NOT
     # use `git add -A -- ':!<path>'` exclude pathspecs: under git >= 2.x
@@ -331,11 +340,20 @@ def git_commit(
 
     log.info("Commit created", extra={"commit_message": commit_msg.split("\n")[0]})
 
+    # Recorded before the push: a run killed mid-push must still show a commit
+    # that restic has not snapshotted
+    if state_dir is not None:
+        _write_state(state_dir / "last_commit", str(int(datetime.now(UTC).timestamp())))
+
     # Push to remote if configured (non-fatal)
     if config.git_remote_url:
+        # Marked before the attempt so a run killed mid-push still counts as unpushed
+        if state_dir is not None:
+            _mark_state_since(state_dir / "unpushed_since")
         push_ok = git_push(config, vault_path)
         if push_ok and state_dir is not None:
             _write_state(state_dir / "last_push", str(int(datetime.now(UTC).timestamp())))
+            _write_state(state_dir / "unpushed_since", "0")
 
     return True, stats, commit_msg, changed_files
 
@@ -403,6 +421,51 @@ def _write_state(path: Path, value: str) -> None:
         path.write_text(value)
     except OSError:
         log.warning("Failed to write state file", extra={"path": str(path)}, exc_info=True)
+
+
+def _mark_state_since(path: Path, timestamp: int | None = None) -> None:
+    """Start the clock in a ``*_since`` state file, logging on failure."""
+    try:
+        mark_since(path, timestamp or int(datetime.now(UTC).timestamp()))
+    except OSError:
+        log.exception("Failed to write state file", extra={"path": str(path)})
+
+
+def _clear_unbacked(state_dir: Path, run_started: int) -> None:
+    """Record that every change made before this run is accounted for.
+
+    A change that landed while the run was in progress may have been missed, so
+    it keeps the clock running. The clear comes before the read: the watcher
+    writes last_change first, so either it or this function restores the mark.
+    """
+    _write_state(state_dir / "unbacked_since", "0")
+    last_change = read_timestamp(state_dir / "last_change") or 0
+    if last_change >= run_started:
+        _write_state(state_dir / "unbacked_since", str(int(last_change)))
+
+
+def _get_head(vault_path: Path) -> str | None:
+    """Get the current commit hash. None if there is no commit yet."""
+    result = run_cmd(["git", "rev-parse", "--verify", "HEAD"], cwd=vault_path, check=False)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _head_is_backed_up(vault_path: Path, state_dir: Path) -> bool:
+    """Check whether the last restic snapshot covers the current commit.
+
+    A clean tree can still hold a commit restic never saw: one whose backup
+    failed, or one made in the vault by another writer.
+    """
+    try:
+        backed_up_head = (state_dir / "last_backup_head").read_text().strip()
+    except OSError:
+        backed_up_head = ""
+    if backed_up_head:
+        return _get_head(vault_path) == backed_up_head
+    # No hash recorded yet (state from an older version): compare our own times
+    last_commit = read_timestamp(state_dir / "last_commit") or 0
+    last_backup = read_timestamp(state_dir / "last_backup") or 0
+    return last_commit <= last_backup
 
 
 def _restic_unlock_stale() -> None:
@@ -488,12 +551,29 @@ def restic_prune(config: Config) -> bool:
 
 
 def run_backup(config: Config, state_dir: Path) -> BackupResult:
-    """Run full backup: git commit + restic backup + prune."""
+    """Run full backup: git commit + restic backup + prune.
+
+    Runs one at a time. An overlapping call waits, so state files are always
+    written by the newest run last.
+    """
+    with _run_lock:
+        return _run_backup(config, state_dir)
+
+
+def _run_backup(config: Config, state_dir: Path) -> BackupResult:
+    """Run full backup. The caller holds ``_run_lock``."""
     vault_path = Path(config.vault_path)
+    run_started = int(datetime.now(UTC).timestamp())
     log.info("Starting backup run", extra={"vault_path": str(vault_path)})
+
+    # A run means a change is waiting, but an earlier run may have cleared the
+    # clock after this batch's last write. Mark it again in case this run fails.
+    _mark_state_since(state_dir / "unbacked_since", run_started)
 
     if not has_changes(vault_path):
         log.info("No changes to backup")
+        if _head_is_backed_up(vault_path, state_dir):
+            _clear_unbacked(state_dir, run_started)
         return BackupResult(success=True)
 
     # Git commit (state_dir passed so last_push is written on successful push)
@@ -514,7 +594,9 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
         # Update state
         _write_state(state_dir / "last_commit", str(int(datetime.now(UTC).timestamp())))
 
-    # Restic backup
+    # Restic backup. HEAD is read first: a commit landing during the backup may
+    # not be in the snapshot.
+    head = _get_head(vault_path)
     if not restic_backup(config, vault_path):
         return BackupResult(
             success=False,
@@ -529,6 +611,8 @@ def run_backup(config: Config, state_dir: Path) -> BackupResult:
 
     # Update state
     _write_state(state_dir / "last_backup", str(int(datetime.now(UTC).timestamp())))
+    _write_state(state_dir / "last_backup_head", head or "")
+    _clear_unbacked(state_dir, run_started)
 
     # Prune (non-fatal if it fails)
     restic_prune(config)
