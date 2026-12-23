@@ -18,6 +18,7 @@ from vault_backup.backup import (
     get_unpushed_commits,
     git_fetch,
     git_push,
+    is_git_operation_in_progress,
     is_snapshot_owed,
     mark_snapshot_owed,
 )
@@ -40,8 +41,7 @@ _STOP_WAIT_SECONDS = 5
 def backup_turn(lock: threading.Lock, wait: float = _BACKUP_LOCK_WAIT_SECONDS) -> Iterator[None]:
     """Hold *lock* for a backup run, but never let it block the backup for good.
 
-    git has no network timeout of its own, so a push retry can hang while
-    holding the lock. After *wait* seconds the backup goes ahead without it.
+    A push retry on a dead connection holds the lock until git times out. After *wait* seconds the backup goes ahead without it.
     """
     acquired = lock.acquire(timeout=wait)
     if not acquired:
@@ -124,6 +124,9 @@ class PushRetrier:
         unpushed = get_unpushed_commits(self.vault_path)
         if unpushed is None or unpushed.count == 0:
             return None
+        if is_git_operation_in_progress(self.vault_path):
+            log.warning("A rebase or merge is in progress in the vault, skipping push retry")
+            return unpushed
         log.info("Retrying push", extra={"unpushed_commits": unpushed.count})
         head = get_head(self.vault_path)
 

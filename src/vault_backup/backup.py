@@ -48,11 +48,13 @@ class UnpushedCommits:
 
 
 def run_cmd(
-    cmd: list[str], *, cwd: Path | None = None, check: bool = True
+    cmd: list[str], *, cwd: Path | None = None, check: bool = True, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run a command and return result."""
     log.debug("Running command", extra={"command": " ".join(cmd)})
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check)
+    return subprocess.run(
+        cmd, cwd=cwd, capture_output=True, text=True, check=check, timeout=timeout
+    )
 
 
 def has_changes(vault_path: Path) -> bool:
@@ -212,6 +214,11 @@ def generate_title(config: Config, body_excerpt: str) -> str | None:
 
 _MAX_PUSH_ATTEMPTS = 3
 
+# git has no network timeout of its own. Generous, so that a large first push
+# over a slow link still fits.
+_GIT_NETWORK_TIMEOUT_SECONDS = 1800
+_TIMED_OUT = 124
+
 # State file: "true" while restic still has to capture pulled-in changes
 SNAPSHOT_OWED = "snapshot_owed"
 
@@ -245,11 +252,41 @@ def get_remote_head(vault_path: Path) -> str | None:
     return result.stdout.strip() or None
 
 
-def git_fetch(vault_path: Path) -> None:
+def _run_git_network(cmd: list[str], vault_path: Path) -> subprocess.CompletedProcess[str]:
+    """Run a git network command, turning a timeout into a failed result.
+
+    Only for commands that leave the working tree alone: killing a rebase
+    midway would leave the vault in pieces.
+    """
+    try:
+        return run_cmd(cmd, cwd=vault_path, check=False, timeout=_GIT_NETWORK_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            cmd, _TIMED_OUT, "", f"timed out after {_GIT_NETWORK_TIMEOUT_SECONDS} seconds"
+        )
+
+
+def git_fetch(vault_path: Path) -> bool:
     """Update the remote-tracking branches of ``origin``."""
-    result = run_cmd(["git", "fetch", "origin"], cwd=vault_path, check=False)
+    result = _run_git_network(["git", "fetch", "origin"], vault_path)
     if result.returncode != 0:
         log.warning("Git fetch failed", extra={"stderr": result.stderr.strip()})
+        return False
+    return True
+
+
+def is_git_operation_in_progress(vault_path: Path) -> bool:
+    """Return True if a rebase or merge is stopped partway in the vault."""
+    try:
+        result = run_cmd(["git", "rev-parse", "--git-dir"], cwd=vault_path, check=False)
+    except OSError:
+        return False
+    if result.returncode != 0:
+        return False
+    git_dir = vault_path / result.stdout.strip()
+    return any(
+        (git_dir / name).exists() for name in ("rebase-merge", "rebase-apply", "MERGE_HEAD")
+    )
 
 
 def get_unpushed_commits(vault_path: Path) -> UnpushedCommits | None:
@@ -283,15 +320,25 @@ def _pull_rebase(
     on_conflict: Callable[[], None] | None = None,
     on_pulled: Callable[[], None] | None = None,
 ) -> bool:
-    """Pull and rebase local commits on top of remote.
+    """Fetch, then rebase local commits on top of remote.
 
+    Leaves a rebase or merge that is already in progress alone: aborting it
+    would throw away someone's uncommitted conflict resolution.
     On conflict, aborts the rebase to restore the pre-rebase state and calls
     *on_conflict*. On success, calls *on_pulled* before anything else can hang
     or fail. Returns True if rebase succeeded.
     """
     log.info("Pulling remote changes with rebase", extra={"branch": branch})
+    if is_git_operation_in_progress(vault_path):
+        log.warning("A rebase or merge is already in progress, not rebasing")
+        return False
+    if not git_fetch(vault_path):
+        return False
+    # --fork-point matches what `git pull --rebase` does
     result = run_cmd(
-        ["git", "pull", "--rebase", "origin", branch], cwd=vault_path, check=False
+        ["git", "rebase", "--fork-point", f"refs/remotes/origin/{branch}"],
+        cwd=vault_path,
+        check=False,
     )
     if result.returncode == 0:
         log.info("Pull rebase completed")
@@ -303,8 +350,8 @@ def _pull_rebase(
         "Pull rebase failed, aborting rebase",
         extra={"stderr": result.stderr.strip()},
     )
-    # The abort only succeeds if a rebase had started, i.e. the pull got past
-    # the fetch and the dirty-tree check and then stopped on a conflict.
+    # The abort only succeeds if the rebase got past the dirty-tree check and
+    # then stopped on a conflict.
     abort = run_cmd(["git", "rebase", "--abort"], cwd=vault_path, check=False)
     if abort.returncode == 0 and on_conflict is not None:
         on_conflict()
@@ -338,7 +385,7 @@ def git_push(
             "Pushing to remote",
             extra={"remote_url": config.git_remote_url, "attempt": attempt},
         )
-        result = run_cmd(["git", "push", "origin", "HEAD"], cwd=vault_path, check=False)
+        result = _run_git_network(["git", "push", "origin", "HEAD"], vault_path)
 
         if result.returncode == 0:
             log.info("Push completed")
@@ -351,7 +398,7 @@ def git_push(
             extra={"stderr": result.stderr.strip(), "attempt": attempt},
         )
 
-        if not rebase:
+        if not rebase or result.returncode == _TIMED_OUT:
             return False
 
         if attempt < _MAX_PUSH_ATTEMPTS:

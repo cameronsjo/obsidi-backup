@@ -496,7 +496,7 @@ class TestPullRebase:
         mock_subprocess.return_value.returncode = 0
         assert _pull_rebase(Path("/vault"), "master") is True
         cmd = mock_subprocess.call_args[0][0]
-        assert cmd == ["git", "pull", "--rebase", "origin", "master"]
+        assert cmd == ["git", "rebase", "--fork-point", "refs/remotes/origin/master"]
 
     def test_aborts_on_conflict(self, mock_subprocess: MagicMock) -> None:
         call_count = 0
@@ -506,7 +506,7 @@ class TestPullRebase:
             call_count += 1
             result = MagicMock()
             result.stderr = ""
-            if cmd[:2] == ["git", "pull"]:
+            if cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "CONFLICT (content): Merge conflict in file.md"
             else:
@@ -520,10 +520,9 @@ class TestPullRebase:
 
         abort_calls = [
             c for c in mock_subprocess.call_args_list
-            if c[0][0][:2] == ["git", "rebase"]
+            if c[0][0] == ["git", "rebase", "--abort"]
         ]
         assert len(abort_calls) == 1
-        assert abort_calls[0][0][0] == ["git", "rebase", "--abort"]
 
 
 class TestGitPush:
@@ -562,7 +561,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 0
             else:
                 result.returncode = 0
@@ -572,12 +571,13 @@ class TestGitPush:
         result = git_push(config_with_remote, Path(config_with_remote.vault_path))
         assert result is True
 
-        # Should have: push (fail), rev-parse, pull --rebase, push (success)
+        # Should have: push (fail), fetch, rebase, push (success)
         push_calls = [c for c in call_sequence if c[:2] == ["git", "push"]]
-        pull_calls = [c for c in call_sequence if c[:2] == ["git", "pull"]]
+        rebase_calls = [c for c in call_sequence if c[:2] == ["git", "rebase"]]
         assert len(push_calls) == 2
-        assert len(pull_calls) == 1
-        assert pull_calls[0] == ["git", "pull", "--rebase", "origin", "master"]
+        assert len(rebase_calls) == 1
+        assert rebase_calls[0] == ["git", "rebase", "--fork-point", "refs/remotes/origin/master"]
+        assert ["git", "fetch", "origin"] in call_sequence
 
     def test_push_fails_after_rebase_conflict(
         self, mock_subprocess: MagicMock, config_with_remote: Config
@@ -593,7 +593,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "CONFLICT"
             else:
@@ -639,7 +639,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 0  # rebase succeeds but push still fails (race)
             else:
                 result.returncode = 0
@@ -729,7 +729,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "conflict"
             else:
@@ -818,7 +818,7 @@ class TestLastPushStateFile:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "conflict"
             else:

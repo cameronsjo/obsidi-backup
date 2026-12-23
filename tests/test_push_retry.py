@@ -374,6 +374,78 @@ class TestPushRetrier:
         thread.assert_not_called()
 
 
+class TestOperationInProgress:
+    @pytest.fixture()
+    def stopped_rebase(self, tmp_vault: Path, other_writer: Path) -> str:
+        """An operator's rebase, stopped after one pick, with the fix not yet committed."""
+        commit(tmp_vault, "first.md", "x")
+        commit(tmp_vault, "note.md", "ours\n")
+        commit(other_writer, "note.md", "theirs\n")
+        git(other_writer, "push", "origin", "HEAD")
+        subprocess.run(
+            ["git", "pull", "--rebase", "origin", "main"], cwd=tmp_vault, capture_output=True
+        )
+        assert (tmp_vault / ".git" / "rebase-merge").exists()
+        (tmp_vault / "note.md").write_text("resolved by hand\n")
+        return git(tmp_vault, "rev-parse", "HEAD")
+
+    def test_retry_leaves_it_alone(
+        self, retrier: PushRetrier, tmp_vault: Path, stopped_rebase: str
+    ) -> None:
+        retrier.retry_once()
+        assert (tmp_vault / "note.md").read_text() == "resolved by hand\n"
+        assert (tmp_vault / ".git" / "rebase-merge").exists()
+        assert get_head(tmp_vault) == stopped_rebase
+
+    @pytest.mark.usefixtures("stopped_rebase")
+    def test_pull_rebase_does_not_abort_it(self, tmp_vault: Path) -> None:
+        """The backup's own push takes this path."""
+        assert backup._pull_rebase(tmp_vault, "main") is False
+        assert (tmp_vault / "note.md").read_text() == "resolved by hand\n"
+        assert (tmp_vault / ".git" / "rebase-merge").exists()
+
+    @pytest.mark.usefixtures("stopped_rebase")
+    def test_retry_does_not_push(
+        self, retrier: PushRetrier, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        push = MagicMock()
+        monkeypatch.setattr("vault_backup.push_retry.git_push", push)
+        retrier.retry_once()
+        push.assert_not_called()
+
+    @pytest.mark.usefixtures("stopped_rebase")
+    def test_status_is_unknown(self, config: Config) -> None:
+        assert HealthState(config=config).to_status_dict()["push"] == "unknown"
+
+
+class TestNetworkTimeout:
+    def test_hung_remote_fails_the_push(
+        self, config: Config, tmp_vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "gitconfig").write_text('[protocol "ext"]\n\tallow = always\n')
+        git(tmp_vault, "remote", "set-url", "origin", "ext::sleep 5")
+        monkeypatch.setattr(backup, "_GIT_NETWORK_TIMEOUT_SECONDS", 0.3)
+        start = time.monotonic()
+        assert backup.git_fetch(tmp_vault) is False
+        # A push that timed out gives up at once instead of waiting on a fetch too
+        fetch = MagicMock()
+        monkeypatch.setattr(backup, "git_fetch", fetch)
+        assert backup.git_push(config, tmp_vault) is False
+        fetch.assert_not_called()
+        assert time.monotonic() - start < 4
+
+
+class TestRemoteUrlRewrite:
+    def test_insteadof_does_not_reset_tracking_refs(
+        self, config: Config, tmp_vault: Path, tmp_path: Path
+    ) -> None:
+        git(tmp_vault, "config", f"url.{tmp_path}/.insteadOf", "alias:")
+        aliased = replace(config, git_remote_url="alias:remote.git")
+        git(tmp_vault, "remote", "set-url", "origin", "alias:remote.git")
+        main_module.initialize_git(aliased)
+        assert HealthState(config=aliased).to_status_dict()["push"] == "ok"
+
+
 class TestOwedSnapshot:
     @pytest.fixture()
     def restic(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:

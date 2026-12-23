@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from vault_backup.backup import get_unpushed_commits
+from vault_backup.backup import get_unpushed_commits, is_git_operation_in_progress
 
 if TYPE_CHECKING:
     from vault_backup.config import Config
@@ -110,7 +110,10 @@ class HealthState:
         push = "disabled"
         if self.config.git_remote_url:
             push = "unknown"
-            unpushed = get_unpushed_commits(Path(self.config.vault_path))
+            # Partway through a rebase, HEAD does not hold all local commits yet
+            vault_path = Path(self.config.vault_path)
+            if not is_git_operation_in_progress(vault_path):
+                unpushed = get_unpushed_commits(vault_path)
             if unpushed is not None:
                 push = "pending" if unpushed.count else "ok"
         oldest_unpushed = unpushed.oldest_timestamp if unpushed else None

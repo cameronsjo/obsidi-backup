@@ -179,7 +179,8 @@ def initialize_git(config: Config) -> None:
     # Configure remote if specified
     if config.git_remote_url:
         _result = subprocess.run(
-            ["git", "remote", "get-url", "origin"],
+            # Not `git remote get-url`: that applies url.*.insteadOf rewrites
+            ["git", "config", "--get", "remote.origin.url"],
             cwd=vault_path, capture_output=True, text=True,
         )
         if _result.returncode != 0:

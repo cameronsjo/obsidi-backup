@@ -236,7 +236,7 @@ The key insight: even when the vault is content-quiet, `obsidi-headless`'s `ob s
 - `ok` — the remote has every local commit, as of the last push or fetch
 - `pending` — `unpushed_commits` commits are waiting; `oldest_unpushed_commit_at` and `seconds_since_oldest_unpushed_commit` give the age of the oldest
 - `disabled` — `GIT_REMOTE_URL` is not set, so nothing is pushed
-- `unknown` — git could not tell, for example before the first commit
+- `unknown` — git could not tell, for example before the first commit or while a rebase or merge is unfinished
 
 `push` does not affect `status`. `pending` is normal for a moment after each commit, so alert on it only when it lasts.
 
