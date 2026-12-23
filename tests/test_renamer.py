@@ -101,6 +101,25 @@ class TestSanitizeTitle:
     def test_empty_string(self) -> None:
         assert sanitize_title("") == ""
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (".hidden", "hidden"),
+            ("...x", "x"),
+            ("  .hidden", "hidden"),
+            (". \t. hidden", "hidden"),
+            ("/.hidden", "hidden"),  # illegal-char removal exposes the dot
+            ("../../.hidden", "hidden"),
+            ("...", ""),
+            (". . .", ""),
+        ],
+    )
+    def test_strips_leading_dots(self, raw: str, expected: str) -> None:
+        assert sanitize_title(raw) == expected
+
+    def test_keeps_inner_and_trailing_dots(self) -> None:
+        assert sanitize_title("v1.2 notes etc.") == "v1.2 notes etc."
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -178,6 +197,46 @@ class TestUntitledRenamerSkipGuards:
             result = renamer([event])
         assert result == []
         mock_gen.assert_not_called()
+
+    def test_skips_note_in_hidden_folder(
+        self, config_with_renamer: Config, tmp_vault: Path
+    ) -> None:
+        """Guard 3: renaming inside a dot-folder would yield another hidden path."""
+        folder = tmp_vault / "notes" / ".drafts"
+        folder.mkdir(parents=True)
+        f = folder / "Untitled.md"
+        f.write_text("x" * 100)
+        event = HookEvent(type=HookEventType.NEW_FILE, path=str(f))
+        renamer = UntitledRenamer(config_with_renamer)
+        mock_gen = MagicMock(return_value="My Title")
+
+        assert renamer._process_event(event, mock_gen) is None
+        mock_gen.assert_not_called()
+        assert f.exists()
+
+    def test_vault_under_hidden_folder_still_renames(
+        self, tmp_path: Path, tmp_state_dir: Path, renamer_config_enabled: RenamerConfig
+    ) -> None:
+        """Dot-folders above the vault root do not count."""
+        vault = tmp_path / ".data" / "vault"
+        vault.mkdir(parents=True)
+        f = vault / "Untitled.md"
+        f.write_text("x" * 100)
+        config = Config(
+            vault_path=str(vault),
+            state_dir=str(tmp_state_dir),
+            renamer=renamer_config_enabled,
+        )
+        event = HookEvent(type=HookEventType.NEW_FILE, path=str(f))
+
+        with patch("vault_backup.renamer.subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 1  # use the fs rename
+            result = UntitledRenamer(config)._process_event(
+                event, MagicMock(return_value="My Title")
+            )
+
+        assert result is not None
+        assert (vault / "My Title.md").exists()
 
     def test_skips_when_body_too_short(
         self, config_with_renamer: Config, tmp_vault: Path
@@ -313,6 +372,35 @@ class TestUntitledRenamerSanitize:
 
         result = renamer._process_event(event, mock_gen)
         assert result is None
+
+    def test_dotted_title_does_not_produce_hidden_note(
+        self, config_with_renamer: Config, untitled_file: Path, untitled_event: HookEvent
+    ) -> None:
+        renamer = UntitledRenamer(config_with_renamer)
+
+        with patch("vault_backup.renamer.subprocess.run") as mock_run:
+            mock_run.return_value.returncode = 1  # use the fs rename
+            result = renamer._process_event(untitled_event, MagicMock(return_value=".hidden"))
+
+        assert result is not None
+        assert Path(result[1]).name == "hidden.md"
+        assert (untitled_file.parent / "hidden.md").exists()
+
+    @pytest.mark.parametrize("raw_title", ["...", ".Untitled"])
+    def test_dotted_title_with_no_usable_name_keeps_untitled(
+        self,
+        config_with_renamer: Config,
+        untitled_file: Path,
+        untitled_event: HookEvent,
+        raw_title: str,
+    ) -> None:
+        """Nothing usable left after dot stripping → the note keeps its default name."""
+        renamer = UntitledRenamer(config_with_renamer)
+
+        result = renamer._process_event(untitled_event, MagicMock(return_value=raw_title))
+
+        assert result is None
+        assert untitled_file.exists()
 
     def test_title_length_capped(
         self, config_with_renamer: Config, tmp_vault: Path
