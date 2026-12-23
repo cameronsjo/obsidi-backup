@@ -160,12 +160,15 @@ class DebouncedHandler(FileSystemEventHandler):
             if not was_pending:
                 (self.state_dir / "last_change").write_text(str(int(self._last_event_time)))
                 (self.state_dir / "pending_changes").write_text("true")
-                # After last_change: run_backup re-reads it once it has cleared this
-                mark_since(self.state_dir / "unbacked_since", int(self._last_event_time))
                 log.info(
                     "Change detected, backup scheduled in %d seconds",
                     self.debounce_seconds,
                 )
+
+            # On every event, not just the first: an earlier run may clear this
+            # while the batch is still open. After last_change, which run_backup
+            # re-reads once it has cleared this.
+            mark_since(self.state_dir / "unbacked_since", int(self._last_event_time))
 
             # Cancel existing timer
             if self._timer:

@@ -219,7 +219,7 @@ curl -i http://localhost:8080/health/deep
 
 Answers `200` when every check is `healthy` or `disabled`, and `503` otherwise, so monitors that read only the status code see a failure. The container's built-in `HEALTHCHECK` uses it.
 
-- `backup` — `unhealthy` when a change has waited more than 24 hours for a commit and restic snapshot. `unknown` when no backup is on record and the service has been up longer than `DEBOUNCE_SECONDS`.
+- `backup` — `unhealthy` when a change has waited more than 24 hours for a commit and restic snapshot. `unknown` when no backup is on record and the service has been up longer than `DEBOUNCE_SECONDS`. Files that git ignores aren't covered: changing one doesn't start a restic run, so it reaches a snapshot only with the next tracked change.
 - `push` — `unhealthy` when a commit has waited more than 24 hours to reach `GIT_REMOTE_URL`. `disabled` when no remote is set. A manual `git push` doesn't clear it; the next pushed commit does.
 
 A new install reports `unknown` (`503`) from one debounce period after startup until its first backup completes. Keep `STATE_DIR` on a volume, or a recreated container does the same until the next vault change is backed up. In `DRY_RUN` mode, simulated backups count as backups.

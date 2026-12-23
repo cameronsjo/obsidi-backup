@@ -749,9 +749,8 @@ def _run_backup(config: Config, state_dir: Path) -> BackupResult:
     run_started = int(datetime.now(UTC).timestamp())
     log.info("Starting backup run", extra={"vault_path": str(vault_path)})
 
-    # A run means a change is waiting. The watcher marks only the start of a
-    # batch, so an earlier run may have cleared the clock before a later write in
-    # the same batch. Mark it again here in case this run fails.
+    # A run means a change is waiting, but an earlier run may have cleared the
+    # clock after this batch's last write. Mark it again in case this run fails.
     _mark_state_since(state_dir / "unbacked_since", run_started)
 
     if not has_changes(vault_path):
