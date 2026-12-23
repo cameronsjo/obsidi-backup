@@ -129,6 +129,7 @@ Plus backend-specific variables (see table above).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `VAULT_PATH` | `/vault` | Path to Obsidian vault |
+| `STATE_DIR` | `/app/state` | Where backup state is kept between restarts. Mount a volume here |
 | `DEBOUNCE_SECONDS` | `300` | Wait time after last change (5 min) |
 | `HEALTH_PORT` | `8080` | Health endpoint port |
 
@@ -139,6 +140,7 @@ Plus backend-specific variables (see table above).
 | `GIT_USER_NAME` | `Obsidian Backup` | Commit author name |
 | `GIT_USER_EMAIL` | `backup@local` | Commit author email |
 | `GIT_REMOTE_URL` | - | Git remote to push commits to. Pushing is disabled when unset |
+| `EXCLUDED_PATHS` | `.claude` | Comma-separated paths, relative to the vault, that are never committed to git. Set it to an empty value to exclude nothing. Restic still backs these paths up |
 
 When `GIT_REMOTE_URL` is set, each backup pushes its commit to `origin`. A failed push doesn't stop the restic backup. It sends a warning notification, and the push is retried at startup and every 15 minutes until the remote has every commit. If commits stay unpushed for a day, a warning repeats daily.
 
@@ -168,14 +170,29 @@ Uses Claude Haiku 4.5 to generate meaningful commit messages from changed filena
 |----------|---------|-------------|
 | `ANTHROPIC_API_KEY` | - | Anthropic API key |
 | `ANTHROPIC_MODEL` | `claude-haiku-4-5-20251001` | Model to use |
+| `ANTHROPIC_API_URL` | `https://api.anthropic.com/v1/messages` | Messages API endpoint. Change it to go through a proxy or gateway |
 
-Or use any OpenAI-compatible API:
+Or use any OpenAI-compatible API, which takes precedence when `LLM_API_URL` is set:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LLM_API_URL` | - | API endpoint URL |
 | `LLM_API_KEY` | - | API key |
 | `LLM_MODEL` | `anthropic/claude-haiku-4.5` | Model identifier |
+
+#### Untitled Note Renamer
+
+Renames notes that still have Obsidian's default `Untitled` name, using a title the LLM generates from the note's text. It is off by default, and needs one of the AI providers above. The start of the note's text is sent to that provider. `DRY_RUN` does not stop it: notes are still renamed.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RENAMER_ENABLED` | `false` | Turn the renamer on |
+| `RENAMER_PATTERN` | `^Untitled(?: \d+)?\.md$` | Regular expression for the filenames to rename |
+| `RENAMER_MIN_BODY_CHARS` | `200` | Leave a note alone until its text, without frontmatter, is this long |
+| `RENAMER_EXCERPT_CHARS` | `1500` | Maximum characters of the note sent to the LLM |
+| `RENAMER_MAX_TITLE_CHARS` | `120` | Maximum length of the new title |
+| `RENAMER_MAX_PER_BATCH` | `10` | Maximum renames before each backup, counted separately for new and for edited notes |
+| `RENAMER_SUPPRESS_TTL_SECONDS` | `30` | Seconds the renamer ignores further changes to a note it has just renamed |
 
 #### Retention Policy
 
@@ -191,8 +208,17 @@ Or use any OpenAI-compatible API:
 |----------|---------|-------------|
 | `NOTIFY_LEVEL` | `all` | `all`, `errors` (includes warnings), `success`, or `none` |
 | `DISCORD_WEBHOOK_URL` | - | Discord webhook |
+| `DISCORD_WEBHOOK_USERNAME` | - | Name to post under, instead of the webhook's own |
+| `DISCORD_WEBHOOK_AVATAR_URL` | - | Avatar image URL, instead of the webhook's own |
 | `SLACK_WEBHOOK_URL` | - | Slack incoming webhook |
 | `WEBHOOK_URL` | - | Generic webhook (JSON POST) |
+
+#### Error Tracking
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SENTRY_DSN` | - | Sentry DSN. Error tracking is off when unset |
+| `SENTRY_ENVIRONMENT` | `production` | Environment name attached to Sentry events |
 
 #### Feature Flags
 
