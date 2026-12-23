@@ -194,7 +194,7 @@ class TestGitCommit:
     def test_no_changes_after_staging(self, mock_subprocess: MagicMock, default_config: Config) -> None:
         # git add succeeds, git diff --cached returns empty
         mock_subprocess.return_value.stdout = ""
-        success, summary, commit_msg, changed_files = git_commit(
+        success, summary, commit_msg, changed_files, _ = git_commit(
             default_config, Path(default_config.vault_path)
         )
         assert success is False
@@ -220,7 +220,7 @@ class TestGitCommit:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, summary, commit_msg, changed_files = git_commit(
+        success, summary, commit_msg, changed_files, _ = git_commit(
             default_config, Path(default_config.vault_path)
         )
         assert success is True
@@ -317,7 +317,7 @@ class TestGitCommit:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, _, commit_msg, changed_files = git_commit(config, Path("/vault"))
+        success, _, commit_msg, changed_files, _ = git_commit(config, Path("/vault"))
         assert success is True
         assert changed_files == ["file.md"]
         # Verify git reset was called
@@ -330,6 +330,32 @@ class TestResticBackup:
         mock_subprocess.return_value.returncode = 1
         result = restic_backup(default_config, Path(default_config.vault_path))
         assert result is False
+
+    @pytest.mark.parametrize(
+        ("exit_code", "stderr", "message"),
+        [
+            (10, "Fatal: repository does not exist: x\nIs there", "not initialized"),
+            (1, "Fatal: unable to open repository: no such host\nmore", "unreachable or failed"),
+            (12, "Fatal: wrong password or no key found", "unreachable or failed"),
+            (1, "", "unreachable or failed"),
+        ],
+    )
+    def test_logs_why_repository_check_failed(
+        self,
+        mock_subprocess: MagicMock,
+        default_config: Config,
+        caplog: pytest.LogCaptureFixture,
+        exit_code: int,
+        stderr: str,
+        message: str,
+    ) -> None:
+        mock_subprocess.return_value.returncode = exit_code
+        mock_subprocess.return_value.stderr = stderr
+        assert restic_backup(default_config, Path(default_config.vault_path)) is False
+        record = caplog.records[0]
+        assert message in record.getMessage()
+        assert record.exit_code == exit_code
+        assert record.stderr == stderr.split("\n")[0]
 
     def test_succeeds_when_initialized(self, mock_subprocess: MagicMock, default_config: Config) -> None:
         mock_subprocess.return_value.returncode = 0
@@ -470,7 +496,7 @@ class TestPullRebase:
         mock_subprocess.return_value.returncode = 0
         assert _pull_rebase(Path("/vault"), "master") is True
         cmd = mock_subprocess.call_args[0][0]
-        assert cmd == ["git", "pull", "--rebase", "origin", "master"]
+        assert cmd == ["git", "rebase", "--fork-point", "refs/remotes/origin/master"]
 
     def test_aborts_on_conflict(self, mock_subprocess: MagicMock) -> None:
         call_count = 0
@@ -480,7 +506,7 @@ class TestPullRebase:
             call_count += 1
             result = MagicMock()
             result.stderr = ""
-            if cmd[:2] == ["git", "pull"]:
+            if cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "CONFLICT (content): Merge conflict in file.md"
             else:
@@ -494,10 +520,9 @@ class TestPullRebase:
 
         abort_calls = [
             c for c in mock_subprocess.call_args_list
-            if c[0][0][:2] == ["git", "rebase"]
+            if c[0][0] == ["git", "rebase", "--abort"]
         ]
         assert len(abort_calls) == 1
-        assert abort_calls[0][0][0] == ["git", "rebase", "--abort"]
 
 
 class TestGitPush:
@@ -536,7 +561,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 0
             else:
                 result.returncode = 0
@@ -546,12 +571,13 @@ class TestGitPush:
         result = git_push(config_with_remote, Path(config_with_remote.vault_path))
         assert result is True
 
-        # Should have: push (fail), rev-parse, pull --rebase, push (success)
+        # Should have: push (fail), fetch, rebase, push (success)
         push_calls = [c for c in call_sequence if c[:2] == ["git", "push"]]
-        pull_calls = [c for c in call_sequence if c[:2] == ["git", "pull"]]
+        rebase_calls = [c for c in call_sequence if c[:2] == ["git", "rebase"]]
         assert len(push_calls) == 2
-        assert len(pull_calls) == 1
-        assert pull_calls[0] == ["git", "pull", "--rebase", "origin", "master"]
+        assert len(rebase_calls) == 1
+        assert rebase_calls[0] == ["git", "rebase", "--fork-point", "refs/remotes/origin/master"]
+        assert ["git", "fetch", "origin"] in call_sequence
 
     def test_push_fails_after_rebase_conflict(
         self, mock_subprocess: MagicMock, config_with_remote: Config
@@ -567,7 +593,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "CONFLICT"
             else:
@@ -613,7 +639,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 0  # rebase succeeds but push still fails (race)
             else:
                 result.returncode = 0
@@ -703,7 +729,7 @@ class TestGitPush:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "conflict"
             else:
@@ -712,7 +738,7 @@ class TestGitPush:
             return result
 
         mock_subprocess.side_effect = side_effect
-        success, _, _, _ = git_commit(
+        success, _, _, _, _ = git_commit(
             config_with_remote, Path(config_with_remote.vault_path)
         )
         assert success is True
@@ -792,7 +818,7 @@ class TestLastPushStateFile:
             elif cmd[:2] == ["git", "rev-parse"]:
                 result.returncode = 0
                 result.stdout = "master\n"
-            elif cmd[:2] == ["git", "pull"]:
+            elif cmd[:3] == ["git", "rebase", "--fork-point"]:
                 result.returncode = 1
                 result.stderr = "conflict"
             else:
@@ -825,7 +851,7 @@ class TestLastPushStateFile:
 
         mock_subprocess.side_effect = side_effect
         # Should not raise even with no state_dir
-        success, _, _, _ = git_commit(
+        success, _, _, _, _ = git_commit(
             config_with_remote, Path(config_with_remote.vault_path), state_dir=None
         )
         assert success is True

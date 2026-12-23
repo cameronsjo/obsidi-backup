@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Symmetric protection for two-writer vaults: if `.claude/` (or any other
   client-owned dotfolder) disappears from the server's working tree, the
   deletion is no longer recorded into the backup commit stream.
+- `/status` reports git push state: `push` (`ok`, `pending`, `disabled` or
+  `unknown`), `unpushed_commits`, `oldest_unpushed_commit_at` and
+  `seconds_since_oldest_unpushed_commit`.
+- Warning-level notifications. They pass `NOTIFY_LEVEL=errors` and are held
+  back by `success`; the generic webhook sends them as `"status": "warning"`.
 - `/health/deep` endpoint: answers 503 when a change has waited over 24 hours
   for a commit and restic snapshot, when a commit has waited over 24 hours to be
   pushed, or when no backup is on record after one debounce period.
@@ -31,6 +36,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed `git push` was reported as a successful backup and tried again only
+  after the next vault change. It now sends a warning notification and is
+  retried at startup and every 15 minutes until the remote has every commit,
+  with a daily warning once a commit has been unpushed for a day. If
+  a retry pulls in remote changes, restic runs too, and a failure there sends
+  an error and is retried (#18).
+- A git push or fetch on a dead connection could hang forever and stop restic
+  from running. Both now time out after 30 minutes and count as failed.
+- A failed push could abort a rebase that was already in progress in the vault
+  and discard its uncommitted conflict resolution. It is now left alone.
+  Pushes stay off until it is finished with `git rebase --continue` in the
+  vault, also when a killed run left it behind. Don't use `--abort`: it
+  removes notes that backups committed since the rebase stopped.
+- Every restic failure was logged as "Restic repository not initialized". That
+  message is now kept for restic's exit code 10 (repository does not exist).
+  Other failures log "Restic unreachable or failed", and both include the exit
+  code and the first line of stderr (#17).
+- An unset `GIT_REMOTE_URL` disabled pushing silently. It now logs a warning at
+  startup and shows as `"push": "disabled"` in `/status` (#19).
 - `sync_pipeline_status` stayed `healthy` with the sync client stopped whenever
   anything read the vault. Only writes now refresh `last_watcher_event`, and
   git's own files under `.git/` no longer count.

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from vault_backup.__main__ import initialize_state_dir
-from vault_backup.backup import git_commit, run_backup
+from vault_backup.backup import _TIMED_OUT, git_commit, run_backup
 from vault_backup.config import Config
 
 MODULE = "vault_backup.backup"
@@ -22,7 +22,7 @@ LONG_AGO = "1000"
 def _run(config: Config, state: Path, *, changes: bool, commit: bool = True, restic: bool = True):
     with (
         patch(f"{MODULE}.has_changes", return_value=changes),
-        patch(f"{MODULE}.git_commit", return_value=(commit, "1 file", "msg", ["a.md"])),
+        patch(f"{MODULE}.git_commit", return_value=(commit, "1 file", "msg", ["a.md"], None)),
         patch(f"{MODULE}.restic_backup", return_value=restic),
         patch(f"{MODULE}.restic_prune"),
     ):
@@ -103,7 +103,7 @@ class TestOverlappingRuns:
 
         with (
             patch(f"{MODULE}.has_changes", side_effect=lambda _: next(dirty)),
-            patch(f"{MODULE}.git_commit", return_value=(True, "1 file", "msg", ["a.md"])),
+            patch(f"{MODULE}.git_commit", return_value=(True, "1 file", "msg", ["a.md"], None)),
             patch(f"{MODULE}.restic_backup", side_effect=slow_restic),
             patch(f"{MODULE}.restic_prune"),
         ):
@@ -189,7 +189,11 @@ class TestUnpushedSince:
             patch(f"{MODULE}.run_cmd") as run_cmd,
             patch(f"{MODULE}.get_changed_files", return_value=["a.md"]),
             patch(f"{MODULE}.get_changes_summary", return_value="1 file"),
-            patch(f"{MODULE}.git_push", return_value=push_ok),
+            # A timeout fails the push without a rebase attempt
+            patch(
+                f"{MODULE}._run_git_network",
+                return_value=subprocess.CompletedProcess([], 0 if push_ok else _TIMED_OUT, "", ""),
+            ),
         ):
             run_cmd.return_value.returncode = 0
             git_commit(config, Path(config.vault_path), state_dir=tmp_state_dir)

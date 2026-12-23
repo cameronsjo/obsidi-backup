@@ -36,6 +36,7 @@ Watchdog (file monitor) -> Debounce (5min) -> Git Commit -> Restic Backup -> Not
 - `__main__.py` - Entry point, structured logging, Sentry init, signal handling
 - `watcher.py` - File system monitoring with watchdog, path-segment ignore patterns
 - `backup.py` - Git commit, restic backup, LLM commit messages
+- `push_retry.py` - Timed retry of failed git pushes (every 15 minutes)
 - `config.py` - Frozen dataclass configuration from environment variables
 - `health.py` - HTTP `/health` (liveness), `/health/deep` (503 when backups are failing), `/ready` and `/status` endpoints with thread-safe state
 - `ui.py` - htmx-powered web UI at `/ui` for browsing snapshots and restoring files
@@ -92,6 +93,7 @@ Watchdog (file monitor) -> Debounce (5min) -> Git Commit -> Restic Backup -> Not
 - `DRY_RUN` - `true`/`1`/`yes` to skip actual commits/backups
 - `GIT_USER_NAME` - Git author name (default: `Obsidian Backup`)
 - `GIT_USER_EMAIL` - Git author email (default: `backup@local`)
+- `GIT_REMOTE_URL` - Git remote to push commits to (pushing is disabled when unset)
 - `RETENTION_DAILY` / `RETENTION_WEEKLY` / `RETENTION_MONTHLY` - Restic retention policy
 
 ## Testing

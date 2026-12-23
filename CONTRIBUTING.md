@@ -103,7 +103,9 @@ class PushoverWebhook(NotificationProvider):
         self.user_key = user_key
         self.api_token = api_token
 
-    def send(self, title: str, message: str, *, is_error: bool = False) -> bool:
+    def send(
+        self, title: str, message: str, *, is_error: bool = False, is_warning: bool = False
+    ) -> bool:
         # Implementation here
         ...
 ```

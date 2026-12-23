@@ -138,6 +138,27 @@ Plus backend-specific variables (see table above).
 |----------|---------|-------------|
 | `GIT_USER_NAME` | `Obsidian Backup` | Commit author name |
 | `GIT_USER_EMAIL` | `backup@local` | Commit author email |
+| `GIT_REMOTE_URL` | - | Git remote to push commits to. Pushing is disabled when unset |
+
+When `GIT_REMOTE_URL` is set, each backup pushes its commit to `origin`. A failed push doesn't stop the restic backup. It sends a warning notification, and the push is retried at startup and every 15 minutes until the remote has every commit. If commits stay unpushed for a day, a warning repeats daily.
+
+The sidecar never aborts a rebase or merge that is already in progress in the vault, including a rebase left behind if the container was killed partway. Pushes stay off until it is finished, but backups keep committing whatever is in the vault, conflict markers included. To finish a rebase, in the vault:
+
+1. Fix any conflict markers in your notes.
+2. Run `git add` on each note you fixed or changed. Don't use `git add -A`, which would also commit your `EXCLUDED_PATHS` (`.claude` by default).
+3. Run `git rebase --continue`, and repeat from step 1 if it stops again.
+
+If git still says "You must edit all merge conflicts", a tracked file in an excluded path has probably changed. Set it aside with `git stash push -- .claude` and continue. Once the rebase has finished, bring back only that path:
+
+```bash
+git restore --source='stash@{0}' -- .claude && git stash drop
+```
+
+Don't use `git stash pop`: the stash also holds the notes you had added, and can put conflict markers back into them.
+
+> **Warning:** Don't run `git rebase --abort` here. It removes every note and edit committed since the rebase stopped from the vault. If you have to abort, save those commits first with `git branch rebase-backup`.
+
+When `GIT_REMOTE_URL` is unset, the sidecar logs a warning at startup and `/status` reports `"push": "disabled"`.
 
 #### AI Commit Messages
 
@@ -168,7 +189,7 @@ Or use any OpenAI-compatible API:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `NOTIFY_LEVEL` | `all` | `all`, `errors`, `success`, or `none` |
+| `NOTIFY_LEVEL` | `all` | `all`, `errors` (includes warnings), `success`, or `none` |
 | `DISCORD_WEBHOOK_URL` | - | Discord webhook |
 | `SLACK_WEBHOOK_URL` | - | Slack incoming webhook |
 | `WEBHOOK_URL` | - | Generic webhook (JSON POST) |
@@ -239,6 +260,10 @@ curl http://localhost:8080/status
   "last_change_detected_at": "2024-01-14T09:12:44Z",
   "last_commit_at": "2024-01-14T09:17:44Z",
   "last_push_at": "2024-01-14T09:17:46Z",
+  "push": "ok",
+  "unpushed_commits": 0,
+  "oldest_unpushed_commit_at": null,
+  "seconds_since_oldest_unpushed_commit": null,
   "last_restic_snapshot_at": "2024-01-14T09:17:51Z",
   "pipeline_stale_threshold_seconds": 7200,
   "seconds_since_watcher_event": 412,
@@ -256,6 +281,15 @@ curl http://localhost:8080/status
 
 The key insight: even when the vault is content-quiet, `obsidi-headless`'s `ob sync --continuous` writes ephemeral metadata files (`.obsidian/workspace.json`, lockfiles) at sub-hour cadence. If watcher events stop arriving, the sync process has almost certainly crashed — not just "nothing to sync."
 
+`push` reports whether local commits have reached the git remote:
+
+- `ok` — the remote has every local commit, as of the last push or fetch
+- `pending` — `unpushed_commits` commits are waiting; `oldest_unpushed_commit_at` and `seconds_since_oldest_unpushed_commit` give the age of the oldest
+- `disabled` — `GIT_REMOTE_URL` is not set, so nothing is pushed
+- `unknown` — git could not tell, for example before the first commit or while a rebase or merge is unfinished
+
+`push` does not affect `status`. `pending` is normal for a moment after each commit, so alert on it only when it lasts.
+
 ### Gatus monitoring condition
 
 ```yaml
@@ -265,6 +299,7 @@ The key insight: even when the vault is content-quiet, `obsidi-headless`'s `ob s
   conditions:
     - "[STATUS] == 200"
     - "[BODY].sync_pipeline_status == healthy"
+    - "[BODY].push == ok"  # only if you set GIT_REMOTE_URL
 
 - name: obsidi-backup-health
   url: http://obsidi-backup:8080/health/deep
@@ -316,6 +351,8 @@ Payload format:
 }
 ```
 
+`status` is `success`, `warning` (backed up, but the git push failed), or `error`.
+
 ## Restore
 
 List available snapshots:
@@ -346,11 +383,15 @@ docker exec -it vault-backup restic mount /mnt
 
 ### "Restic repository not initialized"
 
-Run `restic init` after first start:
+Restic reported that the repository does not exist (exit code 10). Check `RESTIC_REPOSITORY` for typos first, because `restic init` creates a new, empty repository at whatever location it names. If this is the first start, run:
 
 ```bash
 docker exec vault-backup restic init
 ```
+
+### "Restic unreachable or failed"
+
+The repository could not be read for some other reason, such as a network outage, a wrong password, or a lock. Don't run `restic init`. The log entry's `exit_code` and `stderr` fields show what restic reported.
 
 ### "Vault directory is not writable"
 
