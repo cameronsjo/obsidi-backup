@@ -178,6 +178,33 @@ class TestDiscovery:
         assert runner(EVENTS) == []
         assert UserHookRunner(config, str(tmp_vault / "hooks"))(EVENTS) == []
 
+    def test_directory_link_in_the_vault_is_refused(
+        self,
+        config: Config,
+        runner: UserHookRunner,
+        hooks_dir: Path,
+        tmp_vault: Path,
+        tmp_path: Path,
+    ) -> None:
+        """The link in the vault is a parent directory, not the last component."""
+        outside = tmp_path / "outside"
+        (outside / "bin").mkdir(parents=True)
+        _script(outside / "bin", "tool", "echo '[\"/vault/x\"]'")
+        (tmp_vault / "cur").symlink_to(outside)
+        (hooks_dir / "absolute").symlink_to(tmp_vault / "cur" / "bin" / "tool")
+        (hooks_dir / "relative").symlink_to("../vault/cur/bin/tool")
+        assert runner(EVENTS) == []
+        assert UserHookRunner(config, str(tmp_vault / "cur" / "bin"))(EVENTS) == []
+
+    def test_links_that_stay_outside_the_vault_run(
+        self, config: Config, hooks_dir: Path, tmp_path: Path
+    ) -> None:
+        _script(tmp_path, "tool", "echo '[\"/vault/x\"]'")
+        (hooks_dir / "absolute").symlink_to(tmp_path / "tool")
+        (hooks_dir / "relative").symlink_to("../tool")
+        (tmp_path / "link").symlink_to("hooks.d")
+        assert UserHookRunner(config, str(tmp_path / "link"))(EVENTS) == ["/vault/x"] * 2
+
     def test_symlink_loop_does_not_stop_startup(self, config: Config, tmp_path: Path) -> None:
         loop = tmp_path / "loop"
         loop.symlink_to(loop)

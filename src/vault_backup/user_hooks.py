@@ -94,19 +94,29 @@ class UserHookRunner:
     def _in_vault(self, path: Path) -> bool:
         """Return True if *path*, or any link it goes through, is in the vault."""
         vault = self._vault_path.resolve()
-        # strict: raises on a symlink loop, which would never end below
-        if path.resolve(strict=True).is_relative_to(vault):
-            return True
-        # A link in the vault may point outside it now, but whoever can write to
-        # the vault can repoint it
-        hop = path.absolute()
-        while True:
-            hop = hop.parent.resolve() / hop.name
-            if hop.is_relative_to(vault):
+        # Raises on a symlink loop, which would never end below
+        path.resolve(strict=True)
+        # Follow links one component at a time. A link in the vault may point
+        # outside it now, but whoever can write to the vault can repoint it.
+        current = Path("/")
+        todo = list(path.absolute().parts[:0:-1])
+        while todo:
+            part = todo.pop()
+            if part == "..":
+                current = current.parent
+                continue
+            current /= part
+            if current.is_relative_to(vault):
                 return True
-            if not hop.is_symlink():
-                return False
-            hop = hop.parent / hop.readlink()
+            if current.is_symlink():
+                target = current.readlink()
+                if target.is_absolute():
+                    current = Path("/")
+                    todo.extend(target.parts[:0:-1])
+                else:
+                    current = current.parent
+                    todo.extend(reversed(target.parts))
+        return False
 
     def _run(self, script: Path, payload: str) -> list[str]:
         """Run one script, killing it and its children when the time limit passes."""
