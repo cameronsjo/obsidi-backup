@@ -36,6 +36,7 @@ Watchdog (file monitor) -> Debounce (5min) -> Git Commit -> Restic Backup -> Not
 - `__main__.py` - Entry point, structured logging, Sentry init, signal handling
 - `watcher.py` - File system monitoring with watchdog, path-segment ignore patterns
 - `backup.py` - Git commit, restic backup, LLM commit messages
+- `user_hooks.py` - Runs user scripts from `HOOKS_DIR` on vault events (JSON on stdin and stdout)
 - `push_retry.py` - Timed retry of failed git pushes (every 15 minutes)
 - `config.py` - Frozen dataclass configuration from environment variables
 - `health.py` - HTTP `/health` (liveness), `/health/deep` (503 when backups are failing), `/ready` and `/status` endpoints with thread-safe state
@@ -90,6 +91,8 @@ Watchdog (file monitor) -> Debounce (5min) -> Git Commit -> Restic Backup -> Not
 - `STATE_DIR` - Path to state directory (default: `/app/state`)
 - `DEBOUNCE_SECONDS` - Debounce period in seconds (default: `300`)
 - `HEALTH_PORT` - Health server port (default: `8080`)
+- `HOOKS_DIR` - Directory of user hook scripts, outside the vault (hooks are off when unset)
+- `HOOKS_TIMEOUT_SECONDS` - Time limit for each hook script (default: `30`)
 - `DRY_RUN` - `true`/`1`/`yes` to skip actual commits/backups
 - `GIT_USER_NAME` - Git author name (default: `Obsidian Backup`)
 - `GIT_USER_EMAIL` - Git author email (default: `backup@local`)

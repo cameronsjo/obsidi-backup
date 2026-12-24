@@ -7,7 +7,9 @@ remain unchanged; these live here to keep the diff reviewable.
 
 from __future__ import annotations
 
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
@@ -289,6 +291,61 @@ class TestSuppression:
 
         assert "/vault/old.md" in handler._suppress_paths
         assert "/vault/new.md" in handler._suppress_paths
+
+    def test_events_seen_while_the_hook_runs_are_dropped(
+        self, tmp_state_dir: Path, default_config: Config
+    ) -> None:
+        """A hook's own write can be observed before the hook has returned."""
+        registry = HookRegistry()
+        handler = _make_handler(tmp_state_dir, registry, default_config)
+        handler.debounce_seconds = 60
+
+        def hook_handler(_events: list[HookEvent]) -> list[str]:
+            handler.on_any_event(_file_event("/vault/note.md"))
+            handler.on_any_event(_file_event("/vault/edited-by-user.md"))
+            return ["/vault/note.md"]
+
+        registry.register(HookEventType.FILE_MODIFIED, hook_handler)
+        handler.on_any_event(_file_event("/vault/note.md"))
+        handler._trigger_backup()
+        handler.cancel()
+
+        assert list(handler._event_acc) == ["/vault/edited-by-user.md"]
+
+    @pytest.mark.parametrize("ttl", [0, 30])
+    def test_window_that_closes_while_the_hook_runs_skips_its_changes(
+        self, tmp_state_dir: Path, default_config: Config, ttl: int
+    ) -> None:
+        """Even if suppression expires before the waiting window gets its turn."""
+        registry = HookRegistry()
+        config = replace(default_config, renamer=RenamerConfig(suppress_ttl_seconds=ttl))
+        handler = _make_handler(tmp_state_dir, registry, config)
+        handler.debounce_seconds = 60
+        batches: list[list[str]] = []
+        second_window_closed = False
+        second = threading.Thread(target=handler._trigger_backup)
+
+        def hook_handler(events: list[HookEvent]) -> list[str]:
+            nonlocal second_window_closed
+            batches.append([e.path for e in events])
+            if len(batches) == 1:
+                handler.on_any_event(_file_event("/vault/note.md"))
+                second.start()
+                deadline = time.monotonic() + 5
+                while handler._pending and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                second_window_closed = not handler._pending
+            return ["/vault/note.md"]
+
+        registry.register(HookEventType.FILE_MODIFIED, hook_handler)
+        handler.on_any_event(_file_event("/vault/note.md"))
+        handler._trigger_backup()
+        second.join(timeout=5)
+        handler.cancel()
+
+        assert second_window_closed
+        assert not second.is_alive()
+        assert batches == [["/vault/note.md"]]
 
     def test_move_into_ignored_dir_skipped(
         self, tmp_state_dir: Path, default_config: Config
