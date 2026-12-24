@@ -389,7 +389,7 @@ Every executable file directly in the directory runs, in order of file name. Fil
 
 If a script changes files, it must print their absolute paths to stdout as a JSON array. Otherwise it is run again for its own changes, after every backup. For a rename, print both the old and the new path. Print paths exactly as you received them, and keep `VAULT_PATH` absolute. Send any other output to stderr.
 
-An edit you make to a file while a script is changing it is still backed up, but scripts don't see that file again until its next change.
+An edit you make to a file while a script is changing it is still backed up, but scripts don't see that file again until its next change. The same goes for a new file you create under a name that a script, or the Untitled-note renamer, has just moved away: a second `Untitled.md` made during a rename keeps its name until you edit it again.
 
 This script adds a trailing newline to notes that lack one:
 
