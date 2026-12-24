@@ -194,6 +194,17 @@ Or use any OpenAI-compatible API:
 | `SLACK_WEBHOOK_URL` | - | Slack incoming webhook |
 | `WEBHOOK_URL` | - | Generic webhook (JSON POST) |
 
+#### Hook Scripts
+
+Runs your own executables on the notes that changed, just before each backup. Off until you set `HOOKS_DIR`.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HOOKS_DIR` | - | Directory of scripts to run. It must be outside the vault |
+| `HOOKS_TIMEOUT_SECONDS` | `30` | Seconds each script may run before it is killed |
+
+See [Hook Scripts](#hook-scripts-1) for how to write one.
+
 #### Feature Flags
 
 | Variable | Default | Description |
@@ -352,6 +363,53 @@ Payload format:
 ```
 
 `status` is `success`, `warning` (backed up, but the git push failed), or `error`.
+
+## Hook Scripts
+
+Mount a directory of scripts read-only and point `HOOKS_DIR` at it:
+
+```yaml
+environment:
+  HOOKS_DIR: /hooks.d
+volumes:
+  - ./hooks.d:/hooks.d:ro
+```
+
+> **Warning:** Hook scripts run as the container's user, which is root by default. They can read every environment variable, including `RESTIC_PASSWORD` and your API keys, and change anything in the vault. Only let people you trust write to this directory. Scripts inside the vault, or symlinked from it, are refused, because any device that syncs the vault could plant one. A bind mount gets around that check, so don't mount a folder of your vault as `HOOKS_DIR`.
+
+Every executable file directly in the directory runs, in order of file name. Files without the executable bit are skipped. Each script gets a JSON array of events on stdin:
+
+```json
+[{"type": "new_file", "path": "/vault/New.md", "renamed_from": "/vault/Old.md"}]
+```
+
+- `type` is `new_file`, `file_modified` or `file_deleted`. Scripts run once for each type that occurred, so up to three times per backup.
+- `renamed_from` is the old path if the file was moved, otherwise `null`. A move also sends `file_deleted` for the old path.
+- A file may have changed again or gone by the time your script runs.
+
+If a script changes files, it must print their absolute paths to stdout as a JSON array. Otherwise it is run again for its own changes, after every backup. For a rename, print both the old and the new path. Print paths exactly as you received them, and keep `VAULT_PATH` absolute. Send any other output to stderr.
+
+An edit you make to a file while a script is changing it is still backed up, but scripts don't see that file again until its next change.
+
+This script adds a trailing newline to notes that lack one:
+
+```python
+#!/usr/bin/env python3
+import json, pathlib, sys
+
+changed = []
+for event in json.load(sys.stdin):
+    note = pathlib.Path(event["path"])
+    if event["type"] == "file_deleted" or note.suffix != ".md" or not note.is_file():
+        continue
+    if not note.read_bytes().endswith(b"\n"):
+        with note.open("ab") as f:
+            f.write(b"\n")
+        changed.append(event["path"])
+print(json.dumps(changed))
+```
+
+A background process that keeps the script's stdout open counts as the script still running. A script that fails or times out is logged as a warning, and the other scripts and the backup still go ahead. `DRY_RUN` does not stop scripts from running.
 
 ## Restore
 

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/health/deep` endpoint: answers 503 when a change has waited over 24 hours
   for a commit and restic snapshot, when a commit has waited over 24 hours to be
   pushed, or when no backup is on record after one debounce period.
+- `HOOKS_DIR`: runs your own scripts on changed notes before each backup. Off by
+  default. Scripts get the events as JSON on stdin and print the paths they
+  changed. `HOOKS_TIMEOUT_SECONDS` (default 30) limits each script. Scripts
+  inside the vault are refused.
 
 ### Changed
 
@@ -36,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Changes a hook made to the vault could be handed back to the hooks before the
+  next backup, if they were seen while the hooks were still running.
 - A failed `git push` was reported as a successful backup and tried again only
   after the next vault change. It now sends a warning notification and is
   retried at startup and every 15 minutes until the remote has every commit,

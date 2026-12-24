@@ -186,8 +186,22 @@ def build_default_registry(config: Config) -> HookRegistry:
     Registers built-in handlers based on config flags.
     """
     from vault_backup.renamer import UntitledRenamer
+    from vault_backup.user_hooks import UserHookRunner
 
     registry = HookRegistry()
+
+    # Before the renamer, so that scripts get paths it has not renamed away yet
+    if config.user_hooks.hooks_dir:
+        runner = UserHookRunner(config, config.user_hooks.hooks_dir)
+        for event_type in HookEventType:
+            registry.register(event_type, runner)
+        log.info(
+            "User hook scripts enabled",
+            extra={
+                "hooks_dir": config.user_hooks.hooks_dir,
+                "scripts": [script.name for script in runner.discover()],
+            },
+        )
 
     if config.renamer.enabled:
         renamer = UntitledRenamer(config)

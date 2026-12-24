@@ -159,6 +159,27 @@ class RenamerConfig:
 
 
 @dataclass(frozen=True)
+class UserHooksConfig:
+    """Configuration for user scripts run on vault events."""
+
+    # Directory of executables to run; None turns the feature off
+    hooks_dir: str | None = None
+    # Seconds each script may run before it is killed
+    timeout_seconds: int = 30
+
+    @classmethod
+    def from_env(cls) -> Self:
+        timeout_seconds = _int_env("HOOKS_TIMEOUT_SECONDS", 30)
+        if timeout_seconds < 1:
+            msg = f"Environment variable HOOKS_TIMEOUT_SECONDS must be at least 1, got {timeout_seconds}"
+            raise ValueError(msg)
+        return cls(
+            hooks_dir=os.environ.get("HOOKS_DIR") or None,
+            timeout_seconds=timeout_seconds,
+        )
+
+
+@dataclass(frozen=True)
 class Config:
     """Application configuration."""
 
@@ -194,6 +215,7 @@ class Config:
     llm: LLMConfig = field(default_factory=LLMConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
     renamer: RenamerConfig = field(default_factory=RenamerConfig)
+    user_hooks: UserHooksConfig = field(default_factory=UserHooksConfig)
 
     @classmethod
     def from_env(cls) -> Self:
@@ -218,4 +240,5 @@ class Config:
             llm=LLMConfig.from_env(),
             notify=NotifyConfig.from_env(),
             renamer=RenamerConfig.from_env(),
+            user_hooks=UserHooksConfig.from_env(),
         )

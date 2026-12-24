@@ -58,6 +58,7 @@ class DebouncedHandler(FileSystemEventHandler):
         self._last_event_time: float = 0
         self._timer: threading.Timer | None = None
         self._lock = threading.Lock()
+        self._dispatch_lock = threading.Lock()
         self._pending = False
         self._event_count: int = 0
 
@@ -201,32 +202,46 @@ class DebouncedHandler(FileSystemEventHandler):
             and not self._hook_registry.is_empty()
             and acc_snapshot
         ):
-            from vault_backup.hooks import reduce_accumulator
-
-            events = reduce_accumulator(acc_snapshot)  # type: ignore[arg-type]
-            if events:
-                try:
-                    mutated_paths = self._hook_registry.dispatch(events)
-                except Exception:
-                    log.exception("Hook dispatch raised unexpectedly (isolated)")
-                    mutated_paths = []
-
-                if mutated_paths:
-                    suppress_ttl = (
-                        self._config.renamer.suppress_ttl_seconds
-                        if self._config is not None
-                        else 30
-                    )
-                    expiry = time.time() + suppress_ttl
-                    with self._lock:
-                        for p in mutated_paths:
-                            self._suppress_paths[p] = expiry
+            self._dispatch_hooks(acc_snapshot)
 
         try:
             self.on_changes()
             log.info("Backup callback completed")
         except Exception:
             log.exception("Backup callback failed")
+
+    def _dispatch_hooks(self, acc_snapshot: dict[str, object]) -> None:
+        """Run the hooks on *acc_snapshot* and suppress the paths they changed."""
+        from vault_backup.hooks import reduce_accumulator
+
+        assert self._hook_registry is not None
+        # Each debounce fires on its own thread, so one can come due during a long dispatch
+        with self._dispatch_lock:
+            # That dispatch's own changes may be in this snapshot
+            with self._lock:
+                now = time.time()
+                acc = {p: e for p, e in acc_snapshot.items() if not self._is_suppressed(p, now)}
+
+            events = reduce_accumulator(acc)  # type: ignore[arg-type]
+            if not events:
+                return
+            try:
+                mutated_paths = self._hook_registry.dispatch(events)
+            except Exception:
+                log.exception("Hook dispatch raised unexpectedly (isolated)")
+                mutated_paths = []
+
+            if mutated_paths:
+                suppress_ttl = (
+                    self._config.renamer.suppress_ttl_seconds if self._config is not None else 30
+                )
+                expiry = time.time() + suppress_ttl
+                with self._lock:
+                    for p in mutated_paths:
+                        self._suppress_paths[p] = expiry
+                        # Events that arrived while the hooks were still running
+                        # were recorded before the path was suppressed
+                        self._event_acc.pop(p, None)
 
     def cancel(self) -> None:
         """Cancel any pending backup."""
