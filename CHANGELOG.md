@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the other `RENAMER_*` variables to tune it.
 - `/status` endpoint: `sync_pipeline_status` turns `stale` when nothing has
   written to the vault for `PIPELINE_STALE_THRESHOLD_SECONDS` (default 2 hours),
-  next to the times of the last commit, push and restic snapshot.
+  and stays `unknown` until a first write is seen. It also gives the times of
+  the last commit, push and restic snapshot.
 - `/ready` endpoint for orchestrator readiness probes.
 - `GIT_REMOTE_URL`: pushes each backup commit to a git remote. When another
   writer has pushed first, local commits are rebased on top and the push is
