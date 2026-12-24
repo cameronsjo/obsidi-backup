@@ -12,8 +12,10 @@ import contextlib
 import json
 import logging
 import os
+import selectors
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +27,8 @@ log = logging.getLogger(__name__)
 
 # Longest piece of a script's output copied into a log record
 _LOG_CHARS = 2000
+# A script that prints more than this to stdout or stderr is killed
+_MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 
 
 class UserHookRunner:
@@ -125,40 +129,88 @@ class UserHookRunner:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            encoding="utf-8",
-            # File names need not be valid UTF-8; decode them as os.fsdecode does
-            errors="surrogateescape",
-            # Its own process group, so that a timeout can kill its children too
+            bufsize=0,
+            # Its own process group, so that its children can be killed too
             start_new_session=True,
         ) as proc:
             try:
-                stdout, stderr = proc.communicate(payload, timeout=self._timeout)
-            except subprocess.TimeoutExpired as exc:
-                log.warning(
-                    "Hook script timed out after %d seconds, killed it",
-                    self._timeout,
-                    extra={"script": script.name},
-                )
-                # Bytes even in text mode, or None if nothing was printed
-                partial = (exc.output or b"").decode("utf-8", "surrogateescape")
-                return _parse_mutated(script.name, partial)
+                stdout, stderr, stopped = _communicate(proc, payload.encode(), self._timeout)
             finally:
-                # Still running if communicate() raised, for whatever reason
+                # Still running if it was stopped early or _communicate() raised
                 if proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
 
-        if proc.returncode != 0:
+        if stopped or proc.returncode != 0:
             log.warning(
-                "Hook script failed",
+                "Hook script failed: %s",
+                stopped or f"exit status {proc.returncode}",
                 extra={
                     "script": script.name,
                     "returncode": proc.returncode,
-                    "stderr": ascii(stderr[-_LOG_CHARS:]),
+                    "stderr": ascii(_decode(stderr)[-_LOG_CHARS:]),
                 },
             )
         # Read even after a failure: a script can change files before it fails
-        return _parse_mutated(script.name, stdout)
+        return _parse_mutated(script.name, _decode(stdout))
+
+
+def _decode(output: bytes) -> str:
+    """Decode as os.fsdecode does, since file names need not be valid UTF-8."""
+    return output.decode("utf-8", "surrogateescape")
+
+
+def _communicate(
+    proc: subprocess.Popen[bytes], payload: bytes, timeout: float
+) -> tuple[bytes, bytes, str | None]:
+    """Send *payload* and collect the output, like ``Popen.communicate``.
+
+    Unlike it, stops once a stream exceeds ``_MAX_OUTPUT_BYTES``, so that a script
+    can't use up this process's memory. Returns stdout, stderr and, if the script
+    has to be killed, the reason.
+    """
+    assert proc.stdin and proc.stdout and proc.stderr
+    deadline = time.monotonic() + timeout
+    timed_out = f"timed out after {timeout} seconds"
+    output = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    stopped = None
+    unsent = memoryview(payload)
+
+    os.set_blocking(proc.stdin.fileno(), False)
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdin, selectors.EVENT_WRITE)
+        for stream in output:
+            selector.register(stream, selectors.EVENT_READ)
+
+        while selector.get_map() and not stopped:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                stopped = timed_out
+                break
+            for key, _ in selector.select(remaining):
+                if key.fileobj is proc.stdin:
+                    try:
+                        unsent = unsent[os.write(key.fd, unsent) :]
+                    except BrokenPipeError:  # the script doesn't read its input
+                        unsent = unsent[:0]
+                    if not unsent:
+                        selector.unregister(proc.stdin)
+                        proc.stdin.close()
+                    continue
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                output[key.fileobj] += chunk
+                if len(output[key.fileobj]) > _MAX_OUTPUT_BYTES:
+                    stopped = f"printed more than {_MAX_OUTPUT_BYTES} bytes"
+
+    if not stopped:
+        try:
+            proc.wait(max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            stopped = timed_out
+    return bytes(output[proc.stdout]), bytes(output[proc.stderr]), stopped
 
 
 def _parse_mutated(script_name: str, stdout: str) -> list[str]:

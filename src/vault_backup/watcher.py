@@ -190,19 +190,11 @@ class DebouncedHandler(FileSystemEventHandler):
             self._event_count = 0
             (self.state_dir / "pending_changes").write_text("false")
 
-            # Snapshot and clear the accumulator atomically
-            acc_snapshot = dict(self._event_acc)
-            self._event_acc.clear()
-
         log.info("Debounce period elapsed, triggering backup (%d events)", event_count)
 
         # Dispatch hooks before on_changes() when registry is active
-        if (
-            self._hook_registry is not None
-            and not self._hook_registry.is_empty()
-            and acc_snapshot
-        ):
-            self._dispatch_hooks(acc_snapshot)
+        if self._hook_registry is not None and not self._hook_registry.is_empty():
+            self._dispatch_hooks()
 
         try:
             self.on_changes()
@@ -210,17 +202,17 @@ class DebouncedHandler(FileSystemEventHandler):
         except Exception:
             log.exception("Backup callback failed")
 
-    def _dispatch_hooks(self, acc_snapshot: dict[str, object]) -> None:
-        """Run the hooks on *acc_snapshot* and suppress the paths they changed."""
+    def _dispatch_hooks(self) -> None:
+        """Run the hooks on the accumulated events and suppress the paths they changed."""
         from vault_backup.hooks import reduce_accumulator
 
         assert self._hook_registry is not None
         # Each debounce fires on its own thread, so one can come due during a long dispatch
         with self._dispatch_lock:
-            # That dispatch's own changes may be in this snapshot
+            # Taken only now, once that dispatch has dropped the events it caused itself
             with self._lock:
-                now = time.time()
-                acc = {p: e for p, e in acc_snapshot.items() if not self._is_suppressed(p, now)}
+                acc = dict(self._event_acc)
+                self._event_acc.clear()
 
             events = reduce_accumulator(acc)  # type: ignore[arg-type]
             if not events:

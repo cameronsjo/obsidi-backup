@@ -435,7 +435,7 @@ for event in json.load(sys.stdin):
 print(json.dumps(changed))
 ```
 
-A background process that keeps the script's stdout open counts as the script still running. A script that fails or times out is logged as a warning, and the other scripts and the backup still go ahead. `DRY_RUN` does not stop scripts from running.
+A background process that keeps the script's stdout open counts as the script still running. A script that prints more than 10 MiB to stdout or stderr is killed. A script that fails, times out or is killed is logged as a warning, and the other scripts and the backup still go ahead. `DRY_RUN` does not stop scripts from running.
 
 ## Restore
 

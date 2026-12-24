@@ -229,7 +229,7 @@ class TestIsolation:
         _script(hooks_dir, "20-fails", "echo '[\"/vault/partial\"]'; echo oops >&2; exit 3")
         _script(hooks_dir, "30-ok", "echo '[\"/vault/ok\"]'")
         assert runner(EVENTS) == ["/vault/partial", "/vault/ok"]
-        failed = next(r for r in caplog.records if r.message == "Hook script failed")
+        failed = next(r for r in caplog.records if r.message.startswith("Hook script failed"))
         assert failed.returncode == 3  # type: ignore[attr-defined]
         assert "oops" in failed.stderr  # type: ignore[attr-defined]
         assert failed.levelno == logging.WARNING
@@ -256,6 +256,30 @@ class TestIsolation:
         while _is_running(child) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not _is_running(child)
+
+    @pytest.mark.parametrize("stream", [1, 2])
+    def test_script_that_floods_its_output_is_killed(
+        self,
+        runner: UserHookRunner,
+        hooks_dir: Path,
+        stream: int,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr("vault_backup.user_hooks._MAX_OUTPUT_BYTES", 100_000)
+        # Ends by itself, so that this fails rather than fills memory if the limit is gone
+        _script(hooks_dir, "10-floods", f"head -c 1000000 /dev/zero >&{stream}")
+        _script(hooks_dir, "20-ok", "echo '[\"/vault/ok\"]'")
+        assert runner(EVENTS) == ["/vault/ok"]
+        assert "printed more than 100000 bytes" in caplog.text
+
+    def test_script_that_closes_its_output_still_times_out(
+        self, config: Config, hooks_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _script(hooks_dir, "a", "exec <&- >&- 2>&-; sleep 60")
+        config = replace(config, user_hooks=UserHooksConfig(str(hooks_dir), timeout_seconds=1))
+        assert UserHookRunner(config, str(hooks_dir))(EVENTS) == []
+        assert "timed out after 1 seconds" in caplog.text
 
     def test_paths_printed_before_a_timeout_are_kept(self, config: Config, hooks_dir: Path) -> None:
         _script(hooks_dir, "a", "echo '[\"/vault/a\"]'; sleep 60")
